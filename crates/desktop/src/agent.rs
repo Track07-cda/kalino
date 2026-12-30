@@ -163,6 +163,7 @@ struct Inner {
     shots: PathBuf,
     o: Options,
     push: AtomicBool,
+    wayland: AtomicBool,
     canvas: Mutex<Canvas>,
     painted: Condvar,                       // with canvas: the stream's reader put squares in
     stream: Mutex<Watch>,                   // the /watch stream: kept open or not, its opening, the connection now
@@ -634,7 +635,7 @@ impl AgentDesktop {
         let link = Link::new(url, AGENT_PORT, &o.token, o.timeout);
         let push = o.push && o.tiles && !o.here;
         Ok(AgentDesktop { inner: Arc::new(Inner {
-            link, shots: shots.into(), push: AtomicBool::new(push), canvas: Mutex::new(Canvas::new()),
+            link, shots: shots.into(), push: AtomicBool::new(push), wayland: AtomicBool::new(false), canvas: Mutex::new(Canvas::new()),
             painted: Condvar::new(), stream: Mutex::new(Watch::default()),
             squares: Mutex::new(VecDeque::new()), squared: AtomicUsize::new(0), received: AtomicUsize::new(0),
             pictures: Mutex::new(()),
@@ -722,6 +723,10 @@ impl Desktop for AgentDesktop {
     fn focused(&self) -> Result<(String, String), Trouble> {
         let d = self.inner.call(route::FOCUS, "", None)?;
         Ok((d.get("window").map_or(String::new(), py::str_of), d.get("app").and_then(Value::as_str).unwrap_or("").into()))
+    }
+
+    fn observe_after_launch(&self) -> bool {
+        self.inner.wayland.load(Ordering::SeqCst)
     }
 
     fn execute(&self, a: &Action, rest: bool) -> Result<Outcome, Trouble> {
@@ -943,6 +948,7 @@ impl Desktop for AgentDesktop {
     /// the screen, the routes it serves (serves reads them).
     fn health(&self) -> Result<Json, Trouble> {
         let d = self.inner.call(route::HEALTH, "", None)?;
+        self.inner.wayland.store(d.get("session").and_then(Value::as_str) == Some("wayland"), Ordering::SeqCst);
         if let Some(Value::Array(routes)) = d.get("routes") {
             let served = routes.iter().map(py::str_of).filter(|r| self.inner.o.list || r != route::ELEMENTS);
             *self.inner.routes.lock().unwrap() = Some(served.collect());

@@ -129,6 +129,10 @@ pub trait Desktop: Send + Sync {
         Ok((self.focused_id()?, String::new()))
     }
 
+    /// A launch request can return before the target application has a window.
+    /// Such a desktop needs a new observation and plan before the next step.
+    fn observe_after_launch(&self) -> bool { false }
+
     /// Runs one action and, with `rest`, waits for the screen to come to rest.
     fn execute(&self, a: &Action, rest: bool) -> Result<Outcome, Trouble>;
 

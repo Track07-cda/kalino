@@ -2606,3 +2606,27 @@ fn uncertain_input_pauses_without_a_retry_and_reports_only_the_affected_step() {
     let grouped = answers(&[(4, String::new())], &results);
     assert!(grouped[0].0.contains(&not_known(1, 1, 4, CHECK_INPUT)));
 }
+
+#[test]
+fn a_launch_barrier_skips_streamed_input_and_requests_a_new_observation() {
+    use kalino_planner::brief::{became, Became};
+    let mut core = Core::new("", CoreConfig::default(), None);
+    core.segments.push(Words::from("Open an editor and type Hello"));
+    let launch = Action { action_id: "launch".into(), kind: "activate_app".into(), ..Action::default() };
+    core.acting = Some(launch.clone());
+    core.stream = Some(Stream {
+        accepted: true, read: vec![Step { kind: "activate_app".into(), ..Step::default() }],
+        sent: vec![launch], ..Stream::default()
+    });
+    let result = Executed { action_id: "launch".into(), status: "rejected".into(),
+                            reason: ran_in_part(1, 1, "Launch requested"), ..Executed::default() };
+    assert!(core.handle(&Event::Executed(result)).is_empty());
+    for kind in ["type", "keys"] {
+        let extra = Step { kind: kind.into(), ..Step::default() };
+        assert!(core.stream(&Streamed { step: Some(extra), ..Streamed::default() }).is_empty());
+    }
+    let effects = core.handle(&Event::Planned(Planned::default()));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Observe(_))), "{effects:?}");
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Dispatch(_) | Effect::Plan(_))));
+    assert!(matches!(became(&core.history).as_slice(), [Became::Ran, Became::Not(_, _), Became::Skipped]));
+}

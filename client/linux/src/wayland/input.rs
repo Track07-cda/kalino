@@ -471,7 +471,11 @@ impl Wayland {
             return stale(&a.target);
         }
         if a.kind == "activate_app" {
-            return apps::open(&a.string("app").unwrap_or_default(), None);
+            apps::open(&a.string("app").unwrap_or_default(), None)?;
+            // The launcher acknowledged the request, not keyboard focus. Invalidate
+            // even a raw /run sequence until /observe reads the desktop again.
+            self.interrupt();
+            return Ok(());
         }
         if a.kind == "type" {
             self.check_keyboard_target()?;

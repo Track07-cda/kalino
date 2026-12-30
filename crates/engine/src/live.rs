@@ -1695,6 +1695,7 @@ impl Shared {
                 r = moved;
             }
             let then = parts.get(n + 1).or(if n + 1 == parts.len() { next } else { None });
+            let launch = kind == "activate_app" && self.desktop.observe_after_launch();
             if PRESSES.contains(&kind.as_str()) {
                 r.window = target.clone();              // the agent presses its keys only with that window in front
             }
@@ -1722,7 +1723,7 @@ impl Shared {
                     r.target = control.clone();
                 }
                 loop {
-                    let got = if then.is_none() && self.look && !more {
+                    let got = if then.is_none() && self.look && !more && !launch {
                         match desk(|| self.desktop.execute_look(&r, &format!("{}-look", a.action_id), self.now())) {
                             Ok((outcome, seen_look)) => {
                                 look = seen_look;
@@ -1758,6 +1759,20 @@ impl Shared {
             };
             (status, reason) = ran;
             if status != "done" {
+                break;
+            }
+            // A launcher's success says nothing about which window now takes keys.
+            // Never promote the old focus to a new target. End streamed replies too,
+            // even when their next step has not arrived yet.
+            if launch {
+                let why = "Launch requested. Check that the target application is in front before continuing.";
+                if then.is_some() || more {
+                    n += 1; // the launch ran, only the suffix was rejected
+                    status = "rejected".into();
+                    reason = why.into();
+                } else {
+                    told.push(why.into());
+                }
                 break;
             }
             if !in_place(kind, args) {                  // it rested: what it brought up is in front (held_from)
@@ -3253,4 +3268,75 @@ fn uncertain_input_stops_the_batch_before_enter() {
     assert_eq!(status, "failed");
     assert!(matches!(not_known_of(&reason), Some((1, 1, 3, _))));
     assert_eq!(*lock(&fake.0), ["keys", "type"]);
+}
+
+#[test]
+fn unconfirmed_launch_ends_the_batch_before_any_input() {
+    use kalino_base::protocol::ran_in_part_of;
+    use kalino_desktop::drive::{done, Outcome, Trouble as DesktopError};
+    use kalino_planner::brief::Call;
+
+    use std::sync::atomic::AtomicUsize;
+    struct Launch {
+        ran: Mutex<Vec<String>>,
+        // Virtual time in milliseconds advances when the desktop settles.
+        now: AtomicUsize,
+        focused_at: Option<usize>,
+        asynchronous: bool,
+    }
+    impl Desktop for Launch {
+        fn observe(&self, _: &str, _: f64) -> Result<Observation, DesktopError> { unreachable!() }
+        fn observe_after_launch(&self) -> bool { self.asynchronous }
+        fn focused_id(&self) -> Result<String, DesktopError> {
+            Ok(if self.focused_at.is_some_and(|t| self.now.load(Ordering::SeqCst) >= t) {
+                "editor"
+            } else { "chat" }.into())
+        }
+        fn serves(&self, name: &str) -> bool { name == "execute_look" }
+        fn execute(&self, a: &Action, rest: bool) -> Result<Outcome, DesktopError> {
+            lock(&self.ran).push(a.kind.clone());
+            if a.kind == "activate_app" { assert!(rest); }
+            if rest { self.now.fetch_add(400, Ordering::SeqCst); }
+            Ok(done())
+        }
+        fn execute_look(&self, _: &Action, _: &str, _: f64) -> Result<(Outcome, Option<Observation>), DesktopError> {
+            panic!("an early look cannot acknowledge a launch")
+        }
+    }
+    impl Planner for Launch {
+        fn plan(&self, _: &Plan) -> Result<Decision, Failed> { unreachable!() }
+        fn calls(&self) -> Vec<Call> { vec![] }
+    }
+
+    for (focused_at, asynchronous) in [(Some(2000),true), (None,true), (Some(100),false)] {
+        let fake = Arc::new(Launch { ran: Mutex::default(), now: AtomicUsize::new(0), focused_at, asynchronous });
+        let core = Core::new("", CoreConfig::default(), None);
+        let trace = Path::new(if cfg!(windows) { "NUL" } else { "/dev/null" });
+        let setup = Setup { look: asynchronous, ..Setup::default() };
+        let live = Live::new(fake.clone(), fake.clone(), Box::new(core), trace, setup).unwrap();
+        let mut a = Action { kind: "seq".into(), window: "chat".into(), expires_at: Num::Int(60), version: -1,
+                             ..Action::default() };
+        a.args.insert("steps".into(), json!([{"kind":"activate_app","args":{"app":"Editor"}},
+                                             {"kind":"type","args":{"text":"Hello"}},
+                                             {"kind":"keys","args":{"combo":"return"}}]));
+        let (status, reason, look) = live.s.run_action(&a, None, 0, false, None);
+        if !asynchronous {
+            assert_eq!(status, "done");
+            assert_eq!(*lock(&fake.ran), ["activate_app","type","keys"]);
+            continue;
+        }
+        assert_eq!(*lock(&fake.ran), ["activate_app"]);
+        assert_eq!(status, "rejected");
+        assert!(matches!(ran_in_part_of(&reason), Some((1, 3, _))));
+        assert!(look.is_none());
+        // Also cover streaming, before the next step is known.
+        a.kind = "activate_app".into();
+        a.args = json!({"app":"Editor"}).as_object().unwrap().clone();
+        for more in [false,true] {
+            fake.now.store(0,Ordering::SeqCst);
+            let (status, _, look) = live.s.run_action(&a,None,0,more,None);
+            assert_eq!(status,if more { "rejected" } else { "done" });
+            assert!(look.is_none());
+        }
+    }
 }
