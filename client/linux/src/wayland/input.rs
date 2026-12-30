@@ -8,6 +8,7 @@ use crate::{
 };
 use kalino_agent_core::{
     action::{notches, Action},
+    desktop::Run,
     keys::{self, Typed},
     wire::{bad, input_uncertain, stale, unable, Error, INPUT_UNCERTAIN},
 };
@@ -206,7 +207,7 @@ fn dispatch(
     steps: Vec<Step>,
     first: Option<usize>,
     mut check: impl FnMut() -> Result<(), Error>,
-    mut emit: impl FnMut(Event) -> Result<(), Error>,
+    mut emit: impl FnMut(Event, bool) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut written = false;
     for (index, step) in steps.into_iter().enumerate() {
@@ -219,8 +220,9 @@ fn dispatch(
                     }
                     check().map_err(|e| typing_error(e, written))?;
                 }
-                written |= first == Some(index);
-                emit(event).map_err(|e| typing_error(e, written))?;
+                let begins_write = first == Some(index);
+                emit(event, begins_write).map_err(|e| typing_error(e, written))?;
+                written |= begins_write;
             }
         }
     }
@@ -263,6 +265,22 @@ fn compose(
     Ok(())
 }
 
+// Check the same HTTP request for the whole action. Poll without consuming
+// protocol bytes. Cleanup sends releases directly, even after a disconnect.
+fn check_request(run: Run<'_>) -> Result<(), Error> {
+    use rustix::event::{poll, PollFd, PollFlags};
+    if Instant::now() >= run.until {
+        return unable("input deadline reached");
+    }
+    if let Some(peer) = run.peer {
+        let mut fds = [PollFd::new(peer, PollFlags::RDHUP)];
+        if !matches!(poll(&mut fds, Some(&Default::default())), Ok(0)) {
+            return unable("input client disconnected");
+        }
+    }
+    Ok(())
+}
+
 impl Wayland {
     fn send(&self, event: Event) -> Result<(), Error> {
         match self.eis.lock().unwrap().as_mut() {
@@ -271,13 +289,16 @@ impl Wayland {
         }
     }
 
-    fn emit(&self, event: Event) -> Result<(), Error> {
+    fn emit(&self, event: Event, run: Run<'_>, begins_write: bool) -> Result<(), Error> {
         let mut state = self.state.lock().unwrap();
         self.check_input()?;
         if matches!(event, Event::Key(_, true)) {
             self.check_keyboard_target()?;
         }
-        self.send(event)?;
+        check_request(run)?;
+        // Everything above is local validation. Only a backend send can
+        // have reached the application, even if the send itself fails.
+        self.send(event).map_err(|e| typing_error(e, begins_write))?;
         state.record(event);
         Ok(())
     }
@@ -323,7 +344,7 @@ impl Wayland {
         Ok(true)
     }
 
-    fn type_text(&self, text: &str, window: &str, access: &Access) -> Result<(), Error> {
+    fn type_text(&self, text: &str, window: &str, access: &Access, run: Run<'_>) -> Result<(), Error> {
         let parts = keys::typing(text);
         let unicode = super::unicode_fallback();
         let mut sent = false;
@@ -342,9 +363,10 @@ impl Wayland {
             let mut require_focus = self.after_navigation()?;
             let mut parts = parts.into_iter().peekable();
             while let Some(part) = parts.next() {
+                check_request(run)?;
                 self.check_input()?;
                 let navigation = matches!(part, Typed::Key(_));
-                let symbols = match part {
+                let symbols = match &part {
                     Typed::Key(name) => vec![symbol(name)?],
                     Typed::Text(t) => {
                         let symbols: Vec<_> = t.chars().map(|ch| Keysym::from_char(ch).raw()).collect();
@@ -360,12 +382,13 @@ impl Wayland {
                             drop(off.take());
                             let target = access.prepare_insert(window)?;
                             if target.editable_text() {
-                                access.insert_prepared(&target, &t, || {
+                                access.insert_prepared(target, t, || {
                                     self.check_input()?;
-                                    self.check_keyboard_target()
+                                    self.check_keyboard_target()?;
+                                    check_request(run)
                                 })?;
                             } else if unicode {
-                                self.unicode(&t, access, &target, &mut sent)?;
+                                self.unicode(t, access, &target, &mut sent, run)?;
                             } else {
                                 return unable("Unicode input (AT-SPI): focused control does not expose EditableText");
                             }
@@ -381,6 +404,23 @@ impl Wayland {
                     return unable("window_changed: lost the focused control during typing");
                 }
                 require_focus |= focus.is_some();
+                // A few thousand direct strokes can outlast a request. Prefer
+                // checked inserts for long runs, retaining keys for short edits,
+                // non-editable controls and applications without EditableText.
+                if let Typed::Text(t) = &part {
+                    if t.len() >= 128 && t.is_ascii() {
+                        if let Some(target) = focus.as_ref().and_then(KeyFocus::bulk_target) {
+                            drop(off.take());
+                            access.insert_prepared(target, t, || {
+                                self.check_input()?;
+                                self.check_keyboard_target()?;
+                                check_request(run)
+                            })?;
+                            sent = true;
+                            continue;
+                        }
+                    }
+                }
                 let before = if navigation { focus.as_ref().and_then(|t| t.multiline_count()) } else { None };
                 off.get_or_insert_with(ime::off);
                 for sym in symbols {
@@ -389,9 +429,9 @@ impl Wayland {
                     } else if !window.is_empty() && !access.still_active(window) {
                         return unable("window_changed: focus changed during typing");
                     }
+                    self.emit(Event::Key(sym, true), run, !sent)?;
                     sent = true;
-                    self.emit(Event::Key(sym, true))?;
-                    self.emit(Event::Key(sym, false))?;
+                    self.emit(Event::Key(sym, false), run, false)?;
                     if focus.is_some() || navigation {
                         sleep(FOCUS_SETTLE);
                     }
@@ -423,7 +463,14 @@ impl Wayland {
         Ok(())
     }
 
-    fn unicode(&self, text: &str, access: &Access, target: &Insertion, sent: &mut bool) -> Result<(), Error> {
+    fn unicode(
+        &self,
+        text: &str,
+        access: &Access,
+        target: &Insertion,
+        sent: &mut bool,
+        run: Run<'_>,
+    ) -> Result<(), Error> {
         if !self.state.lock().unwrap().held.is_empty() {
             return unable("release held keys and buttons before Unicode input");
         }
@@ -448,8 +495,10 @@ impl Wayland {
                 },
                 |event| {
                     // Ctrl and Shift alone cannot have inserted a character.
-                    *sent |= event == Event::Key(key::u, true);
-                    self.emit(event)
+                    let starts = event == Event::Key(key::u, true);
+                    self.emit(event, run, starts && !*sent)?;
+                    *sent |= starts;
+                    Ok(())
                 },
             )?;
             // Never continue a run after an unsupported shortcut inserted hex
@@ -462,6 +511,19 @@ impl Wayland {
     }
 
     pub fn perform(&self, a: &Action, access: &Access) -> Result<(), Error> {
+        self.perform_in(
+            a,
+            access,
+            Run {
+                generation: self.generation.load(SeqCst),
+                until: Instant::now() + Duration::from_secs(55),
+                peer: None,
+            },
+        )
+    }
+
+    pub fn perform_in(&self, a: &Action, access: &Access, run: Run<'_>) -> Result<(), Error> {
+        check_request(run)?;
         self.check_input()?;
         // A resolution change since the last observation invalidates the action.
         for source in self.capture.lock().unwrap().iter_mut() {
@@ -483,7 +545,7 @@ impl Wayland {
             if !a.window.is_empty() && current != a.window {
                 return unable("window_changed: focus changed before typing");
             }
-            return self.type_text(&a.string("text").unwrap_or_default(), &current, access);
+            return self.type_text(&a.string("text").unwrap_or_default(), &current, access, run);
         }
         let steps = gesture(a, self.size, &self.state.lock().unwrap(), self.portal.layout.as_ref())?;
         // Validate the whole gesture before pressing a button or modifier,
@@ -525,7 +587,12 @@ impl Wayland {
         } else {
             None
         };
-        dispatch(steps, first, || target.as_ref().map_or(Ok(()), KeyFocus::check_keys), |event| self.emit(event))?;
+        dispatch(
+            steps,
+            first,
+            || target.as_ref().map_or(Ok(()), KeyFocus::check_keys),
+            |event, first| self.emit(event, run, first),
+        )?;
         if navigation {
             self.state.lock().unwrap().navigation =
                 origin.map(|origin| Navigation { origin, count, sent: Instant::now() });
@@ -549,6 +616,40 @@ mod tests {
     const SIZE: (f64, f64, f64) = (1280., 800., 1.5);
 
     #[test]
+    fn expired_and_disconnected_requests_cannot_send_another_stroke() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let request = Run { generation: 0, peer: Some(&peer), until: Instant::now() + Duration::from_secs(5) };
+        check_request(request).unwrap();
+        assert!(check_request(Run { until: Instant::now(), ..request }).is_err());
+        drop(client);
+        let until = Instant::now() + Duration::from_secs(1);
+        while check_request(request).is_ok() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        let steps = vec![Send(Key(key::a, true)), Send(Key(key::b, true))];
+        let mut count = 0;
+        let err = dispatch(
+            steps,
+            Some(0),
+            || Ok(()),
+            |_, _| {
+                if count > 0 {
+                    check_request(request)?;
+                }
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(count, 1);
+        assert!(err.to_string().starts_with(INPUT_UNCERTAIN));
+    }
+
+    #[test]
     fn only_a_possible_write_makes_a_later_interruption_uncertain() {
         for (combo, expected) in [("a+b", true), ("shift+x", false), ("ctrl+v", false)] {
             let steps = gesture(&action("keys", json!({"combo":combo})), SIZE, &State::default(), None).unwrap();
@@ -564,10 +665,27 @@ mod tests {
                     checked = true;
                     Ok(())
                 },
-                |_| Ok(()),
+                |_, _| Ok(()),
             );
             assert_eq!(result.unwrap_err().to_string().starts_with(INPUT_UNCERTAIN), expected);
         }
+        // A stop or deadline can arrive between focus validation and the
+        // paste key. Only Ctrl was sent if the final preflight rejected V.
+        let steps = gesture(&action("keys", json!({"combo":"ctrl+v"})), SIZE, &State::default(), None).unwrap();
+        let first = first_write(&steps, &[]);
+        let err = dispatch(
+            steps,
+            first,
+            || Ok(()),
+            |_, begins_write| {
+                if begins_write {
+                    return unable("input interrupted");
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "input interrupted");
         for combo in ["shift+insert", "ctrl+v", "a"] {
             let steps = gesture(&action("keys", json!({"combo":combo})), SIZE, &State::default(), None).unwrap();
             let first = first_write(&steps, &[]);
@@ -575,7 +693,7 @@ mod tests {
                 steps,
                 first,
                 || Ok(()),
-                |e| {
+                |e, _| {
                     if matches!(e, Key(_, false)) {
                         return unable("lost connection");
                     }

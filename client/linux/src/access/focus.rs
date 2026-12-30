@@ -38,6 +38,7 @@ enum FocusSource {
 
 /// A target discovered on the accessibility bus. Pin the connection too: a
 /// replacement bus could reuse the same object paths for another application.
+#[derive(Clone)]
 pub(crate) struct Focus {
     window: Window,
     field: Node,
@@ -148,6 +149,13 @@ impl Focus {
 pub(crate) struct KeyFocus(Vec<Focus>);
 
 impl KeyFocus {
+    /// Only upgrade ordinary keys to bulk insertion on the same pinned field.
+    /// If the interface is absent, direct keys retain all their normal checks.
+    pub(crate) fn bulk_target(&self) -> Option<Insertion> {
+        let [field] = self.0.as_slice() else { return None };
+        field.clone().insertion().ok().filter(Insertion::editable_text)
+    }
+
     /// Only consecutive actions need a handoff. For a later command the
     /// caller discovers the current focus afresh, including in a new window.
     pub(crate) fn recent(sent: Instant) -> bool {
@@ -491,8 +499,15 @@ impl Session {
 
     fn insertion(self: &Arc<Self>, window: Option<&str>) -> Probe<Insertion> {
         let targets = self.focus(window, false)?.ok_or("no focused control reported")?;
-        let focus = targets.single()?;
-        let interfaces = Dbus(&self.conn).interfaces(&focus.field).map_err(|_| "cannot inspect field interfaces")?;
+        targets.single()?.insertion()
+    }
+}
+
+impl Focus {
+    fn insertion(self) -> Probe<Insertion> {
+        let focus = self;
+        let interfaces =
+            Dbus(&focus.window.session.conn).interfaces(&focus.field).map_err(|_| "cannot inspect field interfaces")?;
         let editable_text = interfaces.iter().any(|i| i == EDITABLE_TEXT);
         let (caret, count) = focus.position()?;
         Ok(Insertion { focus, caret, count, editable_text })
@@ -697,7 +712,7 @@ impl Access {
 
     pub(crate) fn insert_prepared(
         &self,
-        target: &Insertion,
+        mut target: Insertion,
         text: &str,
         mut check: impl FnMut() -> Result<(), Error>,
     ) -> Result<(), Error> {
@@ -707,6 +722,20 @@ impl Access {
         if !target.editable_text() {
             return unable("focused control does not expose EditableText");
         }
+        insert_blocks(text, |block| {
+            let (caret, count) = self.insert_block(&target, block, &mut check)?;
+            target.caret = caret;
+            target.count = count;
+            Ok(())
+        })
+    }
+
+    fn insert_block(
+        &self,
+        target: &Insertion,
+        text: &str,
+        check: &mut impl FnMut() -> Result<(), Error>,
+    ) -> Result<(i32, i32), Error> {
         let dbus = Dbus(&target.focus.window.session.conn);
         let Some(length) = length(text, target.focus.toolkit) else { return unable("text too long") };
         let edit = dbus
@@ -722,11 +751,11 @@ impl Access {
             return Err(unconfirmed());
         }
         let (caret, count) = target.confirmed_position(text, false).ok_or_else(unconfirmed)?;
+        let expected = target.caret + (count - target.count);
         if target.focus.toolkit == Toolkit::Gtk4 {
             // GtkEntry can insert successfully while leaving its caret before
             // the new text. Do not move a caret the user has already moved.
             let uncertain = || input_uncertain("text inserted, but the caret could not be confirmed");
-            let expected = target.caret + (count - target.count);
             if caret != expected {
                 let info = dbus.on(&target.focus.field, TEXT).map_err(|_| uncertain())?;
                 if caret != target.caret
@@ -738,9 +767,26 @@ impl Access {
                     return Err(uncertain());
                 }
             }
+        } else if caret != expected {
+            return Err(input_uncertain("text inserted, but the caret moved"));
         }
-        Ok(())
+        Ok((expected, count))
     }
+}
+
+/// Keep focus and the insertion point pinned across calls. No failed block
+/// is retried, even when the application acknowledged every previous block.
+fn insert_blocks(mut text: &str, mut write: impl FnMut(&str) -> Result<(), Error>) -> Result<(), Error> {
+    let mut written = false;
+    while !text.is_empty() {
+        let (block, tail) = text.split_at(text.floor_char_boundary(512.min(text.len())));
+        if let Err(e) = write(block) {
+            return Err(if written { input_uncertain("could not confirm the rest of the text") } else { e });
+        }
+        written = true;
+        text = tail;
+    }
+    Ok(())
 }
 
 fn input_error(reason: &str) -> Error {
@@ -758,6 +804,35 @@ mod tests {
 
     fn node(name: &str) -> Node {
         (":1.5".into(), format!("/{}", name).try_into().unwrap())
+    }
+
+    #[test]
+    fn long_runs_stop_after_the_first_unconfirmed_block() {
+        for text in ["a".repeat(4000), "a".repeat(511) + &"你好🙂".repeat(300)] {
+            let mut delivered = String::new();
+            insert_blocks(&text, |block| {
+                assert!(block.len() <= 512);
+                delivered.push_str(block);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(delivered, text);
+
+            let mut attempted = 0;
+            let err = insert_blocks(&text, |_| {
+                attempted += 1;
+                if attempted == 2 {
+                    unable("field lost focus")
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(attempted, 2);
+            assert!(err.to_string().starts_with("input_uncertain:"));
+            let first = insert_blocks(&text, |_| unable("not started")).unwrap_err();
+            assert_eq!(first.to_string(), "not started");
+        }
     }
 
     #[test]

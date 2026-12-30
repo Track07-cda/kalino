@@ -86,6 +86,12 @@ impl Desktop for Linux {
             Backend::Wayland(w) => w.grab(),
         }
     }
+    fn perform_in(&self, a: &Action, run: kalino_agent_core::desktop::Run<'_>) -> Result<(), Error> {
+        match &self.backend {
+            Backend::Wayland(w) => w.perform_in(a, &self.access, run),
+            Backend::X11(_) => self.perform(a),
+        }
+    }
     fn perform(&self, a: &Action) -> Result<(), Error> {
         let x = match &self.backend {
             Backend::Wayland(w) => return w.perform(a, &self.access),
