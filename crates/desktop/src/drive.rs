@@ -90,7 +90,7 @@ pub type Outcome = (String, String);
 /// and the step may go again without the target (the agent's `stale`).
 pub use kalino_wire::wire::STALE;
 
-/// A type action may have changed the field. Stop the batch without replaying the input.
+/// An input action may have changed the field. Stop the batch without replaying the input.
 pub use kalino_wire::wire::INPUT_UNCERTAIN;
 
 /// The front window's controls as the agent reads them now, with no picture: what it read, whether its cap or its

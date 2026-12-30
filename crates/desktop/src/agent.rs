@@ -41,6 +41,8 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How long to wait for the /watch stream's first picture before asking without it.
 const FIRST_PICTURE: Duration = Duration::from_secs(5);
 /// How many of the last pictures that came in squares are kept (squares): what the tests read of them is within the
@@ -99,7 +101,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { token: String::new(), timeout: Duration::from_secs(60), jpeg: true, width: 0, elements: false,
+        Options { token: String::new(), timeout: REQUEST_TIMEOUT, jpeg: true, width: 0, elements: false,
                   overlay: true, tiles: true, check: false, push: true, codec: "webp".into(), here: false, list: true }
     }
 }
@@ -501,9 +503,44 @@ impl Inner {
         out
     }
 
+    fn guarded_write(&self, a: &Action) -> bool {
+        self.wayland.load(Ordering::SeqCst) && may_write_text(&a.kind, &a.args)
+    }
+
+    // Send one non-retried POST. A dedicated connection lets the agent see
+    // the peer close and lets Link distinguish a failed connect from a lost reply.
+    fn write(&self, a: &Action, mut body: Json) -> Result<Outcome, Trouble> {
+        let timeout = write_timeout(a, self.o.timeout);
+        let margin = (timeout / 4).min(Duration::from_secs(5));
+        body.insert(wire::INPUT_BUDGET_MS.into(), json!((timeout - margin).as_millis() as u64));
+        let (method, path) = route::parts(route::RUN);
+        let reply = match self.link.request_once(method, path, Some(&Value::Object(body)), timeout) {
+            Err(e @ Fault::Unsent(_)) => return Err(e.into()),
+            Ok(answer) if answer.status == 401 => return Err(Fault::Token.into()),
+            Ok(answer) if answer.status == 400 => return Ok(failed(&error(&answer.json()?))),
+            Ok(answer) if answer.status == 200 => {
+                self.received.store(answer.body.len(), Ordering::SeqCst);
+                answer.json().ok()
+            }
+            _ => None,
+        };
+        match reply {
+            Some(d) if d.get("ok").is_some_and(Value::is_boolean) => {
+                self.note_run(&d);
+                Ok(outcome(a, &d))
+            }
+            _ => Ok((INPUT_UNCERTAIN.into(), "The agent did not confirm the write.".into())),
+        }
+    }
+
     fn run(&self, body: Json) -> Result<(Json, Vec<u8>), Trouble> {
         let (d, strip) = self.exchange(route::RUN, "", Some(&Value::Object(body)))?;
-        if d.get("ok").map_or(false, py::truthy) {
+        self.note_run(&d);
+        Ok((d, strip))
+    }
+
+    fn note_run(&self, d: &Json) {
+        if ok(d) {
             let mut wait = json!({"waited": float(d.get("waited"), 0.0), "changed": d.get("changed").map_or(false, py::truthy),
                                   "grabs": d.get("grabs").cloned().unwrap_or(Value::Null)});
             if let Some(look) = d.get("look") {
@@ -518,7 +555,6 @@ impl Inner {
                 self.waits.note(w);
             }
         }
-        Ok((d, strip))
     }
 
     fn send_in_order(self: &Arc<Self>, what: Value) {
@@ -548,6 +584,18 @@ impl Inner {
             let _ = tx.send(what);
         }
     }
+}
+
+/// Long runs can require a focus check and a compositor round trip per key.
+/// Honor a shorter configured timeout. Reserve time for settling and the reply.
+fn write_timeout(a: &Action, configured: Duration) -> Duration {
+    let mut timeout = configured;
+    if configured == REQUEST_TIMEOUT && a.kind == "type" {
+        if let Some(text) = a.args.get("text").and_then(Value::as_str) {
+            timeout = timeout.max(Duration::from_millis((text.chars().count() as u64).saturating_mul(50)));
+        }
+    }
+    timeout.min(Duration::from_millis(wire::MAX_INPUT_MS))
 }
 
 /// An action as the agent takes it: what to do, and for a step whose keys reach whatever window is in front (PRESSES)
@@ -635,7 +683,10 @@ impl AgentDesktop {
         let link = Link::new(url, AGENT_PORT, &o.token, o.timeout);
         let push = o.push && o.tiles && !o.here;
         Ok(AgentDesktop { inner: Arc::new(Inner {
-            link, shots: shots.into(), push: AtomicBool::new(push), wayland: AtomicBool::new(false), canvas: Mutex::new(Canvas::new()),
+            link, shots: shots.into(), push: AtomicBool::new(push), canvas: Mutex::new(Canvas::new()),
+            // A local launch can continue if the second /health request fails.
+            // Never infer a remote agent's session from the host environment.
+            wayland: AtomicBool::new(o.here && wire::wayland_here()),
             painted: Condvar::new(), stream: Mutex::new(Watch::default()),
             squares: Mutex::new(VecDeque::new()), squared: AtomicUsize::new(0), received: AtomicUsize::new(0),
             pictures: Mutex::new(()),
@@ -736,6 +787,12 @@ impl Desktop for AgentDesktop {
         } else {
             let mut body = json!({"action": wired(a), "settle": rest}).as_object().cloned().unwrap_or_default();
             body.extend(i.shown(a));
+            if i.guarded_write(a) {
+                if !a.window.is_empty() {
+                    body.get_mut("action").unwrap()["window"] = json!(a.window);
+                }
+                return i.write(a, body);
+            }
             i.run(body)?
         };
         Ok(outcome(a, &d))
@@ -746,7 +803,9 @@ impl Desktop for AgentDesktop {
     }
 
     fn execute_look(&self, a: &Action, obs_id: &str, t: f64) -> Result<(Outcome, Option<Observation>), Trouble> {
-        if a.kind == "wait" {
+        // A screenshot failure after a successful edit must not turn the edit
+        // into a failed action. Acknowledge it first and observe independently.
+        if a.kind == "wait" || self.inner.guarded_write(a) {
             return Ok((self.execute(a, true)?, None));
         }
         let i = &self.inner;
@@ -994,5 +1053,76 @@ impl Desktop for AgentDesktop {
 impl Drop for AgentDesktop {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[test]
+fn a_lost_write_reply_is_never_replayed_or_read_as_an_ordinary_failure() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    for mode in ["timeout", "closed", "malformed", "ok", "refused", "invalid", "server error"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("http://{addr}");
+        let options = Options { timeout: Duration::from_millis(150), overlay: false, ..Options::default() };
+        let client = AgentDesktop::new(&host, &std::env::temp_dir(), options).unwrap();
+        let mut a = Action { kind: "type".into(), ..Action::default() };
+        a.args.insert("text".into(), json!("a".repeat(4000)));
+        assert!(!client.inner.guarded_write(&a)); // other platforms keep the original protocol
+        assert!(!client.observe_after_launch());
+        assert!(write_timeout(&a, REQUEST_TIMEOUT) > Duration::from_secs(64));
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut health = BufReader::new(socket);
+            let mut line = String::new();
+            while !line.ends_with("\r\n\r\n") {
+                assert!(health.read_line(&mut line).unwrap() > 0);
+            }
+            assert!(line.starts_with("GET /health "));
+            let body = r#"{"session":"wayland"}"#;
+            write!(health.get_mut(), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            drop(health);
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut r = BufReader::new(socket);
+            let mut size = None;
+            loop {
+                let mut line = String::new();
+                assert!(r.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = Some(n.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut bytes = vec![0; size.unwrap()];
+            r.read_exact(&mut bytes).unwrap();
+            let posted: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(posted["action"]["args"]["text"].as_str().unwrap().len(), 4000);
+            assert!(posted[wire::INPUT_BUDGET_MS].as_u64().unwrap() < 150);
+            assert!(posted.get("look").is_none());
+            // The complete write has arrived. Lose its reply in several ways.
+            let body = match mode {
+                "timeout" => { std::thread::sleep(Duration::from_millis(350)); return; }
+                "closed" => return,
+                "malformed" => "{}",
+                "refused" => r#"{"ok":false,"error":"protected field"}"#,
+                "invalid" => r#"{"ok":false,"error":"unsupported control character"}"#,
+                _ => r#"{"ok":true}"#,
+            };
+            let code = match mode { "invalid" => 400, "server error" => 500, _ => 200 };
+            write!(r.get_mut(), "HTTP/1.1 {code} Test\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        client.health().unwrap();
+        assert!(client.inner.guarded_write(&a) && client.observe_after_launch());
+        let ((status, why), look) = client.execute_look(&a, "test", 0.).unwrap();
+        server.join().unwrap();
+        assert!(look.is_none());
+        if mode == "invalid" {
+            assert_eq!(why, "unsupported control character");
+        }
+        assert_eq!(status, match mode { "ok" => "done", "refused" | "invalid" => "failed", _ => INPUT_UNCERTAIN }, "{mode}");
+        // A new request to the now closed listener never got sent.
+        assert!(matches!(client.execute(&a, false), Err(Trouble::Link(Fault::Unsent(_)))));
     }
 }

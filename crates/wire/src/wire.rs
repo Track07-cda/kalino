@@ -39,7 +39,12 @@ pub fn unable<T>(why: impl Into<String>) -> Result<T, Error> {
 /// "stale": true.
 pub const STALE: &str = "stale";
 
-/// A type action may have changed the field. Stop the batch without replaying the input.
+/// Relative budget for a Wayland /run request, including time spent waiting
+/// for earlier requests. Bound even a client that requests an excessive wait.
+pub const INPUT_BUDGET_MS: &str = "input_budget_ms";
+pub const MAX_INPUT_MS: u64 = 300_000;
+
+/// An input action may have changed the field. Stop the batch without replaying the input.
 pub const INPUT_UNCERTAIN: &str = "input_uncertain";
 /// Distinguish a possibly applied write from other reasons for an unknown action result.
 pub const CHECK_INPUT: &str = "Do not repeat the input. Check the field before continuing.";
