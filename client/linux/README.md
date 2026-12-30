@@ -44,7 +44,9 @@ The display and input features below apply to X11. See [Wayland](#wayland) for t
 
 ## Wayland
 
-Kalino selects the Wayland backend automatically in a Wayland session. It supports screen capture, application launching, clicks, scrolling, dragging, keyboard shortcuts and text entry. The CLI keeps the chat panel closed. To open the optional window, run `kalino-agent --app`.
+Kalino selects the Wayland backend automatically in a Wayland session. It supports screen capture, application launching, clicks, scrolling, dragging, keyboard shortcuts and text entry. After a launch request, Kalino checks the screen again before planning further actions.
+
+The CLI keeps the chat panel closed. To open the optional window, run `kalino-agent --app`.
 
 ### Build and check
 
@@ -70,8 +72,11 @@ A single stream can cover the whole desktop. `KALINO_WAYLAND_MULTI=0` requests o
 
 ### Checking text input
 
-Run `"$target/debug/kalino-agent" --check-wayland-text` and focus an empty field within five seconds. The check inspects accessibility information without reading the text or typing. Characters outside the keyboard layout require EIS text support or a compatible field exposed through AT-SPI. Kalino leaves the clipboard unchanged. If it cannot confirm an insertion, it pauses for you to check the field.
+Run `"$target/debug/kalino-agent" --check-wayland-text` and focus an empty field within five seconds. The check inspects accessibility information without reading the text or typing. Characters outside the keyboard layout require EIS text support or a compatible field exposed through AT-SPI. Kalino leaves the clipboard unchanged.
 
+In compatible fields Kalino inserts long text in blocks. If it loses confirmation after sending text or a keystroke, it pauses. Check the field before resuming to avoid duplicate text.
+
+- Release held modifiers before typing. EIS accounts for Caps Lock and may refuse input when other modifiers are active.
 - If several windows report themselves active, switch away from the target window and back while Kalino is running.
 - Keep sensitive fields out of tasks. Applications may expose hidden text fields as plain entries. Set `KALINO_WAYLAND_STRICT_INPUT=1` to require a verifiable writable field and reject ambiguous entries.
 - If a field lacks direct insertion, `KALINO_WAYLAND_TEXT_FALLBACK=unicode` enables the optional Ctrl+Shift+U shortcut. Verify support in a disposable field first.
@@ -81,3 +86,7 @@ Run `"$target/debug/kalino-agent" --check-wayland-text` and focus an empty field
 Use Stop in Kalino, press Esc with its window focused or use Ctrl+C in the terminal. Ending sharing stops the agent. On desktops with the GlobalShortcuts portal, `KALINO_STOP_SHORTCUT=CTRL+ALT+k` requests a dedicated stop shortcut.
 
 The agent cannot detect global Esc or automatically pause when you take over the mouse or keyboard. It uses screenshot coordinates and cannot list all windows or identify controls under the pointer. The `/user`, `/elements`, `/element` and `/near` endpoints are unavailable on Wayland.
+
+### Automated checks
+
+With `dbus-daemon`, the GStreamer base plugins and libxkbcommon installed, run `cargo test --locked --manifest-path crates/Cargo.toml -- --include-ignored` from the repository root. The Wayland tests use private message buses, simulated input devices and synthetic video. They require no desktop permissions.
