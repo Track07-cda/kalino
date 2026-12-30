@@ -47,6 +47,9 @@
   {:else if name === "docked"}
     <rect x="1.5" y="2.5" width="13" height="11" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/>
     <rect x="9.4" y="4.4" width="3.4" height="7.2" rx=".7" fill="currentColor"/>
+  {:else if name === "pin"}
+    <path d="M5.6 2h4.8M6.4 2v4.2L4.2 9.4h7.6L9.6 6.2V2M8 9.4V14" fill="none" stroke="currentColor" stroke-width="1.4"
+          stroke-linecap="round" stroke-linejoin="round"/>
   {:else if name === "minimize"}
     <path d="M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
   {:else if name === "hide"}

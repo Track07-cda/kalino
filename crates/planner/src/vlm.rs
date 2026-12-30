@@ -8,7 +8,8 @@
 //! them. Screenshots older than the last `image_max` collapse to a line of text, a few at a time. With dialect "qwen4"
 //! the same conversation goes out in Qwen4's own message format.
 
-use crate::brief::{how_it_ran, noted, shortcuts_said, taken};
+use crate::brief::{displays_said, handed_over, how_it_ran, move_island, noted, shortcuts_said, switch_display, taken,
+                   Handed, Handover};
 use crate::brief::{click_of, folded, int_of, is_talk, laid_out, lines, miscalled, named, not_carried_out, number,
                    open_app, own_tools, round_and_round, round_of, identity, screen_date, spoken_over, to_type,
                    yes_answer, yes_question, check_answer, done_question, every, found, open_app_tool,
@@ -25,6 +26,7 @@ use kalino_base::protocol::{check_decision, period, step_parts, CheckDone, Check
 use kalino_base::{keys, py};
 use kalino_models::api::{self, Header};
 use kalino_models::server::{OLLAMA, VLLM};
+use kalino_wire::display::{ISLAND, SWITCH};
 use kalino_wire::frame::Frame;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -594,6 +596,8 @@ fn decision_of(line: &str, call: Option<&Json>, width: f64, height: f64, text: &
         "wait" => act(step("wait", waited(call.get("time"), call.get(UNTIL), call.get(ROLE)), label)),
         "screenshot" => act(step("wait", Json::from_iter([("seconds".to_string(), json!(0.0))]), label)),
         "open_app" => act(Step { label: label.into(), ..open_app(call).unwrap_or(step("activate_app", Json::new(), "")) }),
+        SWITCH => act(Step { label: label.into(), ..switch_display(call).unwrap_or(step(SWITCH, Json::new(), "")) }),
+        ISLAND => act(Step { label: label.into(), ..move_island(call).unwrap_or(step(ISLAND, Json::new(), "")) }),
         "stay_quiet" => said("say", ""),
         "call_user" => {
             let t = call.get("text").map_or(String::new(), py::str_of);
@@ -602,7 +606,7 @@ fn decision_of(line: &str, call: Option<&Json>, width: f64, height: f64, text: &
         "terminate" => {
             let status = call.get("status").map_or("success".to_string(), py::str_of).to_lowercase();
             if ["failure", "fail", "failed", "infeasible"].contains(&status.as_str()) {
-                said("say", &if line.is_empty() { tr("This was not done.", &[]) } else { line.to_string() })
+                said("say", &if line.is_empty() { tr("Not completed.", &[]) } else { line.to_string() })
             } else {
                 said("done", line)
             }
@@ -837,6 +841,7 @@ pub fn part_views(found: &[Part], width: usize, height: usize) -> Vec<View> {
 #[derive(Default)]
 struct State {
     heard: Heard,
+    displays: usize,                // the latest screenshot's displays
     warmed: Option<(Heard, usize, Url)>,
     latest: Url,
     turns: Vec<Turn>,
@@ -861,6 +866,12 @@ struct State {
     calls: Vec<Call>,
     warmups: Vec<(f64, i64, i64)>,
     resalted: Vec<String>,
+    /// the effort changed to while the session runs (tune); None: the settings'
+    effort: Option<String>,
+    /// the conversation before this planner took the session over (take_over), to be laid out with the next request's
+    /// records; and as it was laid out (handed_over), in the first message of the conversation
+    handed: Option<Handover>,
+    earlier: String,
 }
 
 struct Shared {
@@ -974,16 +985,22 @@ impl Shared {
         self.s.dialect == "qwen4" && self.s.think_switch == "budget"
     }
 
+    /// The effort in use: the settings', or the one the session changed to since (tune).
+    fn effort(&self) -> String {
+        self.lock().effort.clone().unwrap_or_else(|| self.s.effort.clone())
+    }
+
     fn template_kwargs(&self, think: bool) -> Value {
         let s = &self.s;
+        let effort = self.effort();
         if s.think == "auto" && s.dialect == "qwen3" {
             return if think { json!({"enable_thinking": true, "reasoning_effort": "medium"}) } else { json!({"enable_thinking": false}) };
         }
         if self.budgeted() {
-            return if s.effort.is_empty() { json!({"enable_thinking": true}) } else {
-                json!({"enable_thinking": true, "reasoning_effort": s.effort}) };
+            return if effort.is_empty() { json!({"enable_thinking": true}) } else {
+                json!({"enable_thinking": true, "reasoning_effort": effort}) };
         }
-        if !s.effort.is_empty() && think { json!({"enable_thinking": think, "reasoning_effort": s.effort}) } else {
+        if !effort.is_empty() && think { json!({"enable_thinking": think, "reasoning_effort": effort}) } else {
             json!({"enable_thinking": think}) }
     }
 
@@ -1017,14 +1034,16 @@ impl Shared {
         if self.s.machine.controls { controls_text(observation) } else { String::new() }
     }
 
-    fn tool(&self) -> Value {
-        tool(self.s.delta > 0.0 && self.s.delta_whole == 0, &own_tools(&self.s.machine, self.s.spoken),
+    /// The tool, with a display switch where `displays` (the latest screenshot's, 0 for the machine's) are two or more.
+    fn tool(&self, displays: usize) -> Value {
+        tool(self.s.delta > 0.0 && self.s.delta_whole == 0, &own_tools(&self.s.machine, self.s.spoken, displays),
              self.s.machine.controls)
     }
 
     fn tools(&self, body: &mut Json) {
         if self.s.dialect == "qwen4" {
-            body.insert("tools".into(), json!([self.tool()]));
+            let displays = self.lock().displays;       // a display plugged in later can be switched to
+            body.insert("tools".into(), json!([self.tool(displays)]));
         }
     }
 
@@ -1034,14 +1053,14 @@ impl Shared {
         }
     }
 
-    fn system(&self, today: &str) -> String {
+    fn system(&self, today: &str, effort: &str) -> String {
         let s = &self.s;
         let text = system_prompt(today, &Prompt {
-            spoken: s.spoken, tools: (s.dialect == "qwen3").then(|| self.tool()), batch: s.batch, terse: s.terse,
+            spoken: s.spoken, tools: (s.dialect == "qwen3").then(|| self.tool(0)), batch: s.batch, terse: s.terse,
             delta: s.delta > 0.0, quiet: s.quiet || s.bare, whole: s.delta > 0.0 && s.delta_whole > 0,
             machine: s.machine.clone(), alongside: s.alongside, runs_on: s.runs_on.clone() });
         let lead = if s.think == "auto" && s.dialect == "qwen3" {
-            reasoning_instructions(if s.effort.is_empty() { "xhigh" } else { &s.effort })
+            reasoning_instructions(if effort.is_empty() { "xhigh" } else { effort })
         } else {
             ""
         };
@@ -1197,7 +1216,8 @@ impl Shared {
                 now: &Heard) -> Vec<Value> {
         st.folded = self.fold(st, self.images(parts));
         let today = st.today.clone();
-        let mut msgs = vec![json!({"role": "system", "content": [{"type": "text", "text": self.system(&today)}]})];
+        let effort = st.effort.clone().unwrap_or_else(|| self.s.effort.clone());
+        let mut msgs = vec![json!({"role": "system", "content": [{"type": "text", "text": self.system(&today, &effort)}]})];
         let mut images: Vec<Url> = st.turns.iter().map(|t| t.image.clone()).collect();
         images.push(image.clone());
         let mut shown: Vec<Option<Vec<View>>> = st.turns.iter().map(|t| t.parts.clone()).collect();
@@ -1221,6 +1241,7 @@ impl Shared {
                     .collect::<Vec<_>>().join("\n");
                 let told = if i == n { note } else { "" };
                 let mut content = picture;
+                content.extend(Self::texts(&[&st.earlier], "\n"));     // what came before this planner took over
                 content.push(json!({"type": "text", "text": opening(&words[0], self.s.spoken, i)}));
                 content.extend(Self::texts(&[&said_, told], "\n"));
                 msgs.push(json!({"role": "user", "content": content}));
@@ -1263,10 +1284,11 @@ impl Shared {
     }
 
     /// Turn i's reply as the conversation sends it back, `now` the words heard by then: a hushed turn's, and one
-    /// spoken over in them, as its call alone.
+    /// spoken over in the words of the turns after it and in them, as its call alone.
     fn reply(&self, st: &State, i: usize, now: &Heard) -> Value {
         let t = &st.turns[i];
-        let hushed = t.hushed || spoken_over(&t.words, now);
+        let since: Vec<&Heard> = st.turns[i + 1..].iter().map(|t| &t.words).chain([now]).collect();
+        let hushed = t.hushed || spoken_over(&t.words, &since);
         let reasoning = if i + 1 <= st.folded || hushed { "" } else { t.reasoning.as_str() };
         if self.s.dialect == "qwen3" {
             let text = match (hushed, t.reply.find("<tool_call>")) {
@@ -1565,12 +1587,17 @@ impl Shared {
             if st.today.is_empty() {
                 st.today = screen_date(&req.observation);
             }
+            if let Some(h) = st.handed.take() {
+                st.earlier = handed_over(&h, &req.history, self.s.spoken);
+            }
             note = self.note(&st, &req.history, glanced.as_ref(), &req.unfinished);
             // kept with the turn before (accept): the conversation's first screenshot keeps none, and goes without
-            told = st.turns.last().map_or(note.clone(), |t| {
+            let shown_on = displays_said(&req.observation);
+            st.displays = req.observation.displays.all.len();
+            told = st.turns.last().map_or(noted(&[&note, &shown_on]), |t| {
                 let new = &req.history[t.seen.min(req.history.len())..];
                 let how = if t.called { how_it_ran(new) } else { String::new() };
-                noted(&[&note, &how, &taken(&req.since)])
+                noted(&[&note, &how, &taken(&req.since), &shown_on])
             });
             words = self.layout(&st, Some(&now));
             self.trim(&mut st, false);
@@ -1785,6 +1812,29 @@ impl Planner for VLMPlanner {
         self.shared.step(req)
     }
 
+    /// What it was handed itself, and each step the conversation still sends.
+    fn handover(&self) -> Handover {
+        let st = self.shared.lock();
+        let steps = st.turns[st.dropped.min(st.turns.len())..].iter()
+            .map(|t| Handed { heard: t.words.clone(), said: t.read().words.clone(), seen: t.seen }).collect();
+        Handover { summary: st.earlier.clone(), steps }
+    }
+
+    fn take_over(&self, earlier: Handover) {
+        self.shared.lock().handed = Some(earlier);
+    }
+
+    /// The effort is taken as it is: each request reads it. The steps per reply and fast mode are not a Qwen's, so
+    /// nothing changes for them.
+    fn tune(&self, name: &str, value: &Value) -> bool {
+        match (name, value) {
+            ("effort", Value::String(effort)) => self.shared.lock().effort = Some(effort.clone()),
+            ("steps" | "fast", _) => {}
+            _ => return false,
+        }
+        true
+    }
+
     /// Read the request `req` would make into the server's cache: its words taken as final, its picture the screen as
     /// it is now, the conversation laid out as the request after the final will have it; continued by one token, so
     /// the reply is not asked for. Nothing joins the conversation, and a failure changes nothing. False where the
@@ -1866,7 +1916,7 @@ impl Planner for VLMPlanner {
         }
     }
 
-    fn check_yes(&self, c: &CheckYes) -> Result<bool, Failed> {
+    fn check_yes(&self, c: &CheckYes) -> Result<(bool, bool), Failed> {
         let (text, stop) = self.shared.question(&yes_question(c), 64)?;
         Ok(yes_answer(&text, &stop))
     }

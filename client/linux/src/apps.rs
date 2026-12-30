@@ -133,6 +133,24 @@ fn installed(menus: &[PathBuf]) -> Vec<(String, App)> {
     out
 }
 
+/// The variables this process set for its own window (main), kept from the applications it starts for the user.
+pub static OWN_ENV: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// A program started for the user, quiet, without the variables set for this process's own window.
+fn for_user(program: &str) -> Command {
+    let mut command = Command::new(program);
+    for name in OWN_ENV.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        command.env_remove(name);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+}
+
+/// Open a web page in the user's browser; whether it went.
+pub fn browse(url: &str) -> bool {
+    for_user("xdg-open").arg(url).spawn().is_ok()
+}
+
 /// What the apps in the dock are called (GNOME's favorites); none where the desktop keeps no such list.
 pub fn dock() -> Vec<String> {
     let kept = Command::new("gsettings")
@@ -159,9 +177,25 @@ fn window<'a>(windows: &'a [Value], classes: &[String]) -> Option<&'a str> {
     windows.iter().find(|w| classes.contains(&class(w))).and_then(|w| w["id"].as_str())
 }
 
+/// What opening an application needs of a desktop: its windows front to back (Screen::windows's), and one of them
+/// (by its app, title or id) brought in front.
+pub trait Windows {
+    fn windows(&self) -> Vec<Value>;
+    fn activate(&self, target: &str) -> Result<(), Error>;
+}
+
+impl Windows for Screen {
+    fn windows(&self) -> Vec<Value> {
+        Screen::windows(self)
+    }
+    fn activate(&self, target: &str) -> Result<(), Error> {
+        Screen::activate(self, target)
+    }
+}
+
 /// Bring the application of this name in front, started when it has no window. A window's own class, title or id
 /// names it too.
-pub fn open(name: &str, screen: &Screen) -> Result<(), Error> {
+pub fn open(name: &str, screen: &dyn Windows) -> Result<(), Error> {
     if screen.activate(name).is_ok() {
         return Ok(());
     }
@@ -196,12 +230,7 @@ pub fn open(name: &str, screen: &Screen) -> Result<(), Error> {
 fn start(file: &Path) -> Result<(), Error> {
     let id = file.file_name().unwrap_or_default();
     for (program, args) in [("gio", vec!["launch".as_ref(), file.as_os_str()]), ("gtk-launch", vec![id])] {
-        let quiet = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let quiet = for_user(program).args(args).status();
         if quiet.is_ok_and(|s| s.success()) {
             return Ok(());
         }

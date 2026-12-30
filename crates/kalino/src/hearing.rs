@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,7 +44,7 @@ pub fn typing() -> String {
 /// That this install hears nobody, and what there is to do, for the user (Python's words, whose kalino-hear is these
 /// ears in a program of their own).
 pub fn no_ears() -> String {
-    tr("This install has no speech recognition (kalino-hear): install kalino again (from source without Rust: \
+    tr("This installation has no speech recognition (kalino-hear): reinstall kalino (from source without Rust: \
         kalino[ears]).", &[]) + "\n" + &typing()
 }
 
@@ -65,20 +66,20 @@ pub fn did_not_come(why: &str) -> String {
         }
     }
     let first = match hosts[..] {
-        [] => return tr("The voice models did not come ({error}). Run kalino again to go on from there.",
+        [] => return tr("The voice models could not be downloaded ({error}). Run kalino again to resume.",
                         &[("error", why)]) + "\n" + &typing(),
-        [host] => tr("The voice models did not come: {host} cannot be reached.", &[("host", host)]),
-        [host, other, ..] => tr("The voice models did not come: neither {host} nor {other} can be reached.",
+        [host] => tr("The voice models could not be downloaded: {host} cannot be reached.", &[("host", host)]),
+        [host, other, ..] => tr("The voice models could not be downloaded: neither {host} nor {other} can be reached.",
                                 &[("host", host), ("other", other)]),
     };
     let hint = tr("To go through a proxy, set HTTPS_PROXY to its address; to use another mirror of huggingface.co, set HF_ENDPOINT to its address.", &[]);
-    [first, tr("Once the network is back, run kalino again: what has come already stays.", &[]), hint, typing()]
+    [first, tr("When the network is back, run kalino again; completed downloads are kept.", &[]), hint, typing()]
         .join("\n")
 }
 
 /// The ears did not start: why, for the user.
 pub fn did_not_start(why: &str) -> String {
-    tr("Speech recognition did not start:", &[]) + "\n" + why
+    tr("Speech recognition could not start:", &[]) + "\n" + why
 }
 
 /// How far the models' download is: the bytes here and in all, and how many come a second just now (None before that
@@ -96,12 +97,13 @@ type Fetching = (Download, Vec<(String, Came)>, Instant, u64);
 
 /// How far the download is, while there is one (None when nothing has to come, or comes any more), and what the user
 /// is to be told of it and has not been yet; once one is over, how far it came and why it failed (empty when it did
-/// not), for a window (message).
+/// not), for a window (message); and once the models were looked for, whether they are all here.
 #[derive(Default)]
 pub struct Coming {
     now: Mutex<Option<Fetching>>,
     news: Mutex<Vec<String>>,
     ended: Mutex<Option<(Download, String)>>,
+    here: AtomicBool,
 }
 
 /// What a window calls the voice models' download: the models speech recognition is heard with, all of them in one.
@@ -166,7 +168,8 @@ impl Coming {
 
     /// Nothing is coming any more, as `fetched` says: a download there was is over, done or failed (why, as the user
     /// is told it, its first line: what the rest says is what to do in a terminal).
-    fn end(&self, fetched: &Result<(), String>) {
+    pub fn end(&self, fetched: &Result<(), String>) {
+        self.here.store(fetched.is_ok(), Ordering::SeqCst);
         let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((mut d, ..)) = now.take() {
             let why = fetched.as_ref().err().map_or("", |why| why.lines().next().unwrap_or(why.as_str()));
@@ -192,38 +195,78 @@ impl Coming {
     pub fn ended(&self) -> bool {
         self.ended.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
+
+    /// Whether the models are all here, as they should be, nothing left to fetch: what is left is loading them from
+    /// the cache.
+    pub fn here(&self) -> bool {
+        self.here.load(Ordering::SeqCst)
+    }
 }
 
 /// Whether the start wants the ears it loads behind, as it comes to know it: not known while its agent comes up, then
 /// yes (a microphone is there) or no (none is, and the session goes on typed). Their models are fetched only after a
-/// yes; at a no, what is loading from the cache is let go once the part under way is loaded.
+/// yes; at a no, what is loading from the cache is let go once the part under way is loaded. Which of their models
+/// are loaded, as the way the user is heard says (picked): all of them to hear the words on this computer, the turns'
+/// alone where a speech API hears the words; not known at the first start until the user picks the way, and nothing
+/// is loaded or fetched before.
 #[derive(Default)]
 pub struct Wanted {
-    said: Mutex<Option<bool>>,
+    said: Mutex<Said>,
     told: Condvar,
 }
 
+#[derive(Default)]
+struct Said {
+    wanted: Option<bool>,
+    turns_only: Option<bool>,
+}
+
 impl Wanted {
-    /// Wanted from the start: kalino live's ears, and kalino hear's.
+    /// Wanted from the start, all of them: kalino live's ears, and kalino hear's.
     pub fn yes() -> Wanted {
-        Wanted { said: Mutex::new(Some(true)), told: Condvar::new() }
+        Wanted { said: Mutex::new(Said { wanted: Some(true), turns_only: Some(false) }), told: Condvar::new() }
+    }
+
+    fn said(&self) -> std::sync::MutexGuard<'_, Said> {
+        self.said.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The start knows now.
     pub fn say(&self, wanted: bool) {
-        *self.said.lock().unwrap_or_else(|e| e.into_inner()) = Some(wanted);
+        self.said().wanted = Some(wanted);
+        self.told.notify_all();
+    }
+
+    /// The way the user is heard is known: by an API (`turns_only`), or on this computer.
+    pub fn pick(&self, turns_only: bool) {
+        self.said().turns_only = Some(turns_only);
         self.told.notify_all();
     }
 
     /// Whether they are wanted, once the start knows.
     fn known(&self) -> bool {
-        let said = self.said.lock().unwrap_or_else(|e| e.into_inner());
-        *self.told.wait_while(said, |s| s.is_none()).unwrap_or_else(|e| e.into_inner()) == Some(true)
+        self.told.wait_while(self.said(), |s| s.wanted.is_none()).unwrap_or_else(|e| e.into_inner()).wanted == Some(true)
+    }
+
+    /// Whether the turns' models alone are wanted, once the way the user is heard is known; None when the start says
+    /// they are not wanted at all.
+    fn turns_only(&self) -> Option<bool> {
+        let said = self.told.wait_while(self.said(), |s| s.turns_only.is_none() && s.wanted != Some(false))
+            .unwrap_or_else(|e| e.into_inner());
+        if said.wanted == Some(false) { None } else { said.turns_only }
+    }
+
+    /// Whether every file of the models wanted is in the cache already, as far as it is known now which are (the
+    /// way the user is heard said): their checks and their loading are all that is left. False while that is not known.
+    pub fn cached(&self) -> bool {
+        let said = self.said();
+        said.wanted != Some(false)
+            && said.turns_only.is_some_and(|t| kalino_voice::hear::models(t).iter().all(|m| m.downloaded()))
     }
 
     /// Whether the start said they are not.
     fn refused(&self) -> bool {
-        *self.said.lock().unwrap_or_else(|e| e.into_inner()) == Some(false)
+        self.said().wanted == Some(false)
     }
 }
 
@@ -344,7 +387,7 @@ fn fetch_from(hubs: &[String], first: f64, models: &[Model], progress: Progress,
         let mut went = from(at);
         if matches!(went, Err(Missed::Unanswered(_))) && at + 1 < hubs.len() {
             at += 1;
-            told(&tr("{hub} did not answer, so the voice models come from {mirror}",
+            told(&tr("{hub} did not respond; downloading the voice models from {mirror}",
                      &[("hub", &host(&hubs[0])), ("mirror", &host(&hubs[at]))]));
             tried.extend(went.err());
             went = from(at);
@@ -629,38 +672,31 @@ fn download(endpoint: &str, hub: &Path, record: &Path, repo: &str, revision: &st
 
 // ------------------------------------------------------------------------------------------ the ears loaded
 
-/// The models the ears are made of: the recognizer, and the microphone's turns (Silero VAD and Smart Turn).
-fn ears_models() -> Vec<Model> {
-    ["recognizer", "silero", "smart_turn"].iter().map(|k| kalino_voice::models::model(k)).collect()
+/// The models the ears are made of: the recognizer, and the microphone's turns (Silero VAD and Smart Turn); the turns'
+/// alone where a speech API hears the words (`turns_only`).
+fn ears_models(turns_only: bool) -> Vec<Model> {
+    kalino_voice::hear::models(turns_only)
 }
 
 /// The ears' models fetched again where the cache lacks them or has them wrong (their download failed before), how far
 /// as `coming` hears; why they did not come, as the user is told.
-pub fn fetch_ears(coming: &Coming) -> Result<(), String> {
-    get(&ears_models(), coming, &Wanted::yes())
+pub fn fetch_ears(coming: &Coming, turns_only: bool) -> Result<(), String> {
+    get(&ears_models(turns_only), coming, &Wanted::yes())
 }
 
 /// The models the ears are made of, fetched first when they are not here yet or not what they should be (how far
-/// that is in `coming`; once they are `wanted`), then loaded: the recognizer with `threads` CPU threads. Not wanted,
-/// what is loaded so far goes.
+/// that is in `coming`; once they are `wanted`), then loaded (kalino_voice::hear::load, all of them side by side):
+/// the recognizer with `threads` CPU threads, where the words are heard on this computer (Wanted's turns_only). Not
+/// wanted, what is loaded goes.
 #[cfg(not(feature = "stand-in-ears"))]
 pub fn load(threads: usize, coming: &Coming, wanted: &Wanted) -> Result<Arc<Ears>, String> {
-    use kalino_voice::asr::{Qwen3Asr, Spoken};
-    use kalino_voice::endpoint::Judge;
-    use kalino_voice::gateway::{Recognizer, Take};
-    use kalino_voice::listen::{Listener, LocalJudge};
     let still = || if wanted.refused() { Err(NOT_WANTED.to_string()) } else { Ok(()) };
-    get(&ears_models(), coming, wanted)?;
+    let turns_only = wanted.turns_only().ok_or_else(|| NOT_WANTED.to_string())?;
+    get(&kalino_voice::hear::models(turns_only), coming, wanted)?;
     still()?;
-    let listener = Arc::new(Listener::load().map_err(|why| did_not_start(&why))?);
+    let ears = kalino_voice::hear::load(threads, turns_only).map_err(|why| did_not_start(&why))?;
     still()?;
-    let model = Arc::new(Qwen3Asr::load(threads).map_err(|why| did_not_start(&why))?);
-    still()?;
-    let recognizer: Recognizer = Box::new(move |context, language| {
-        Ok(Arc::new(Spoken::new(model.clone(), context, language)?) as Arc<dyn Take>)
-    });
-    let judges = Box::new(move || Box::new(LocalJudge::new(listener.clone())) as Box<dyn Judge>);
-    Ok(Arc::new(Ears { recognizer: Some(recognizer), judges }))
+    Ok(Arc::new(ears))
 }
 
 /// The stand-ins take as long to load as KALINO_TEST_EARS_LOAD says (seconds; none when not set), as real ears take a
@@ -674,6 +710,183 @@ pub fn load(_threads: usize, _coming: &Coming, wanted: &Wanted) -> Result<Arc<Ea
     }
     if wanted.refused() { Err(NOT_WANTED.into()) } else { Ok(stand_in::ears()) }
 }
+
+// ------------------------------------------------------------------------------- the way the user is heard
+
+/// What speech recognition on this computer still has to fetch, as the terminal's question shows it beside it ("1.0
+/// GB to download"); empty once its models are all here.
+pub fn still_to_fetch() -> String {
+    let bytes: u64 = kalino_voice::hear::models(false).iter()
+        .flat_map(|m| m.files.iter().filter(|(name, ..)| m.cached(name).is_none()).map(|(_, size, _)| *size)).sum();
+    if bytes == 0 {
+        return String::new();
+    }
+    let size = if bytes >= 1_000_000_000 { format!("{:.1} GB", bytes as f64 / 1e9) }
+               else { format!("{} MB", (bytes as f64 / 1e6).ceil()) };
+    tr("{size} to download", &[("size", &size)])
+}
+
+/// Speech recognition on this computer, loaded in this process after the session began with an API (warm_local):
+/// the words are heard by it from the next thing said on.
+static LOADED_HERE: Mutex<Option<Arc<Ears>>> = Mutex::new(None);
+/// Whether it is being fetched or loaded behind now (warm_local), so that it is once.
+static WARMING: AtomicBool = AtomicBool::new(false);
+/// The CPU threads speech recognition gets unless kalino is given --threads.
+pub const THREADS: i64 = 4;
+/// The CPU threads the start gave its ears (0 until it did): the ones loaded behind get as many.
+pub static EARS_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// What the start loads its ears with, once the way the user is heard is known: 0 not known yet, WORDS (the words heard
+/// on this computer too) or TURNS (the turns alone, an API hearing the words).
+pub static START_LOADS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub const WORDS: u8 = 1;
+pub const TURNS: u8 = 2;
+
+/// Whether this computer's recognition is being fetched or loaded behind now (warm_local).
+pub fn warming() -> bool {
+    WARMING.load(Ordering::SeqCst)
+}
+
+/// Speech recognition on this computer picked while the session runs with an API: its models fetched where they are
+/// not here (`fetch`, which shows the download in the window as at the start), then loaded behind, once; `told` hears
+/// how that went. False where there is nothing to load: the start loads it anyway, has not picked yet (it waits for
+/// the pick, and loads what it says), or it is loaded or loading already.
+pub fn warm_local(fetch: Option<Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>>,
+                  told: Box<dyn FnOnce(Result<(), String>) + Send>) -> bool {
+    if START_LOADS.load(Ordering::SeqCst) != TURNS {
+        return false;
+    }
+    let threads = match EARS_THREADS.load(Ordering::SeqCst) {
+        0 => THREADS as usize,
+        n => n,
+    };
+    if LOADED_HERE.lock().unwrap_or_else(|e| e.into_inner()).is_some() || WARMING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let _ = std::thread::Builder::new().name("local-ears".into()).spawn(move || {
+        let loaded = match fetch {
+            Some(fetch) => fetch(false),                     // the words' models too: this computer hears them
+            None => fetch_ears(&Coming::default(), false),
+        }.and_then(|()| kalino_voice::hear::load(threads, false).map_err(|why| did_not_start(&why)));
+        let went = loaded.map(|ears| *LOADED_HERE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(ears)));
+        WARMING.store(false, Ordering::SeqCst);
+        told(went);
+    });
+    true
+}
+
+/// The session's ears: the turns judged on this computer by `turns`' judges, whichever way the words are heard, and
+/// the words of each thing said heard the way the settings in `store` say as it begins (the user may pick another
+/// meanwhile): on this computer by `turns`' own recognizer (the start's, where it began so) or the one loaded since
+/// (warm_local), or by a speech API with its key (kalino_models::speech). Everything else of the hearing is the same
+/// for both ways: the microphone, the echo, the turns, the gateway.
+pub fn by_choice(turns: Ears, store: PathBuf) -> Ears {
+    let Ears { recognizer: here, judges } = turns;
+    let recognizer: kalino_voice::gateway::Recognizer = Box::new(move |context, language| {
+        let kind = crate::providers::hearing_of(&store).unwrap_or_default();
+        if kind.is_empty() || kind == crate::providers::LOCAL {
+            if let Some(local) = LOADED_HERE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                let recognizer = local.recognizer.as_ref().ok_or("these ears hear turns alone, no words")?;
+                return recognizer(context, language);
+            }
+            let recognizer = here.as_ref().ok_or("these ears hear turns alone, no words")?;
+            return recognizer(context, language);
+        }
+        let take = recognizer_of(&kind, &store, kalino_models::speech::WAITS)?(context, language)?;
+        if kalino_models::speech::audio_cost(&kind, 60.0) == 0.0 {
+            return Ok(take);                      // a server of the user's own: nothing to count
+        }
+        let ledger = speech_ledger();             // set aside once the stream is made: a stream that is not costs nothing
+        let held = match ledger.check(&kind) {
+            Ok(held) => held,
+            Err(why) => {                         // the cap reached: this computer's recognizer, where there is one
+                if let Some(recognizer) = LOADED_HERE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    .and_then(|l| l.recognizer.as_ref().map(|r| r(context, language))) {
+                    return recognizer;
+                }
+                if let Some(recognizer) = here.as_ref() {
+                    return recognizer(context, language);
+                }
+                return Err(capped_line(&why.to_string()));
+            }
+        };
+        Ok(Arc::new(Billed { take, ledger, kind, held, bytes: std::sync::atomic::AtomicUsize::new(0) })
+            as Arc<dyn kalino_voice::gateway::Take>)
+    });
+    Ears { recognizer: Some(recognizer), judges }
+}
+
+/// The speech APIs' ledger: what they spent, each by its kind, against the setting audio_cap.
+pub fn speech_ledger() -> kalino_models::spend::Ledger {
+    let kept = crate::config::kept_in(&crate::config::config_file());
+    let item = crate::config::item("audio_cap").expect("a setting of ITEMS");
+    let cap = crate::config::value_in(&kept, item, std::env::consts::OS).as_str().and_then(|c| c.parse().ok()).unwrap_or(0.0);
+    kalino_models::spend::Ledger::new(kalino_base::places::spend_in(&kalino_base::places::kalino(), SPEECH_LEDGER),
+                                      cap, None)
+}
+
+/// The name of the speech APIs' ledger in the spending folder.
+pub const SPEECH_LEDGER: &str = "speech";
+
+/// Why speech is not recognized once its cap is reached, and how to go on.
+fn capped_line(why: &str) -> String {
+    tr("Speech recognition stopped at its spending cap ({why}). Raise it with kalino config audio_cap 10, or pick \
+        this computer's recognition.", &[("why", why)])
+}
+
+/// An utterance heard by a speech API, its audio counted: what it cost goes on the ledger as it ends, at the API's
+/// price (kalino_models::speech's audio_cost), in place of what was set aside for it.
+struct Billed {
+    take: Arc<dyn kalino_voice::gateway::Take>,
+    ledger: kalino_models::spend::Ledger,
+    kind: String,
+    held: kalino_models::spend::Held,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl kalino_voice::gateway::Take for Billed {
+    fn add(&self, pcm: &[u8]) {
+        self.bytes.fetch_add(pcm.len(), Ordering::SeqCst);
+        self.take.add(pcm);
+    }
+    fn due(&self) -> bool {
+        self.take.due()
+    }
+    fn cancel(&self, n: u64) {
+        self.take.cancel(n);
+    }
+    fn decode(&self, n: u64, last: bool) -> Result<String, kalino_voice::asr::Failed> {
+        self.take.decode(n, last)
+    }
+}
+
+impl Drop for Billed {
+    fn drop(&mut self) {
+        let seconds = self.bytes.load(Ordering::SeqCst) as f64 / (2.0 * f64::from(kalino_voice::mel::SR as u32));
+        let _ = self.ledger.add(&self.kind, kalino_models::speech::audio_cost(&self.kind, seconds), Some(&self.held));
+    }
+}
+
+/// The recognizer of a speech API (or a server of the user's own) as the settings in `store` keep it: its key and app
+/// id, or its address, waiting `waits`; why not where they are wanting.
+pub fn recognizer_of(kind: &str, store: &Path, waits: kalino_models::speech::Waits)
+                     -> Result<kalino_voice::gateway::Recognizer, String> {
+    let cfg = crate::providers::saved(kind, store).map_err(|e| e.0)?;
+    let missing = crate::providers::gaps(kind, &cfg, Path::new(""), store).map_err(|e| e.0)?;
+    if !missing.is_empty() {
+        return Err(format!("{kind} needs {}", missing.join(", ")));
+    }
+    let (key, app_id) = (crate::providers::value(&cfg, "key"), crate::providers::value(&cfg, "app_id"));
+    let api = kalino_models::speech::speech_api(kind).ok_or_else(|| format!("no speech API is called {kind}"))?;
+    if api.address {                              // a server of the user's own: at the address given
+        let url = crate::providers::value(&cfg, "url");
+        return kalino_models::speech::recognizer_at(kind, &url, "", "", waits);
+    }
+    kalino_models::speech::recognizer_at(kind, api.url, &key, &app_id, waits)
+}
+
+/// How long a way of hearing is waited for when it is tried (the window's Check): a stream opened, half a second
+/// heard.
+pub const TRIED_WAITS: kalino_models::speech::Waits = kalino_models::speech::Waits { open: 5.0, last: 3.0 };
 
 /// kalino hear: speech recognition served on this CPU for kalino live --qvoice, in the foreground until it is stopped,
 /// as Python's kalino hear runs its kalino-hear (whose ears these are, here in this process): the same lines, and
@@ -690,7 +903,7 @@ pub fn hear(host: &str, port: &str, threads: &str) -> i32 {
     }
     let given = |v: &str| (!v.is_empty()).then(|| v.to_string());
     let (host, port) = kalino_voice::hear::place(given(host).as_deref(), given(port).as_deref());
-    match served(&host, port, threads.parse().unwrap_or(4)) {
+    match served(&host, port, threads.parse().unwrap_or(THREADS as usize)) {
         Ok(()) => 0,
         Err(why) => {
             eprintln!("kalino-hear: {why}");

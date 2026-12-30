@@ -319,7 +319,7 @@ impl OSWorldDesktop {
                          frontmost: front, focused, windows, elements: vec![], elements_partial: false,
                          screen: Screen { width: Num::Float(w), height: Num::Float(h), scale: Num::Float(1.0),
                                           origin: "top-left".into() },
-                         image: path.display().to_string() })
+                         image: path.display().to_string(), displays: Default::default() })
     }
 
     fn agent_run(&self, code: &str, how: Json) -> Result<Outcome, Trouble> {

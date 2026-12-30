@@ -1,10 +1,11 @@
-<!-- The window's head: at its far left the settings (⋯), or the way back to the conversation from them; then the title,
+<!-- The window's head: at its far left the settings (⋯), a dot on them while a newer Kalino is out, or the way back to
+     the conversation from them; then the title,
      and beside it, small, how the run stands (the state's words in its colour, the step's label after them; nothing while
      it rests), or that the core is not connected, in red, while the app says its core is not running. At the right: the
      microphone (a teal circle while the user is heard, crossed out while not: a click starts or stops listening, as the
-     app's shortcut does),
+     app's shortcut does), the pin (pinned, the window stays while the user speaks),
      the switch between the small panel at the side of the screen and the large window, the button that minimizes the
-     window (to the Dock or the taskbar) and the one that hides it (the menu bar or the tray shows it again). A press on the head anywhere but its buttons moves the window
+     small window (the large one has the system's) and the one that hides it (the menu bar or the tray shows it again). A press on the head anywhere but its buttons moves the window
      with the pointer (drag), as a title bar does. -->
 <script lang="ts">
   import type * as P from "./gen/protocol";
@@ -12,14 +13,17 @@
   import { DOWN, STATES, idle } from "./look";
   import Knob from "./Knob.svelte";
 
-  let { state, core, settings, large, listening, onsettings, onlisten, onlayout, onhide }: {
+  let { state, core, settings, newer, large, listening, pinned, onsettings, onlisten, onpin, onlayout, onhide }: {
     state: P.State | null;
     core: P.HostMessage["host"]["core"] | null;
     settings: boolean;
+    newer: boolean;
     large: boolean;
     listening: boolean;
+    pinned: boolean;
     onsettings: () => void;
     onlisten: () => void;
+    onpin: () => void;
     onlayout: () => void;
     onhide: () => void;
   } = $props();
@@ -38,7 +42,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <header onmousedown={drag}>
-  <Knob label={away} icon={settings ? "back" : "settings"} onclick={onsettings}/>
+  <Knob label={away} icon={settings ? "back" : "settings"} marked={newer && !settings} tip="start" onclick={onsettings}/>
   <div class="middle">
     <span class="title">{settings ? tr("Settings") : "Kalino"}</span>
     {#if core && !core.running}
@@ -57,9 +61,12 @@
     {/if}
   </div>
   <Knob label={hear} icon={listening ? "mic" : "micoff"} lit={listening} onclick={onlisten}/>
+  <Knob label={pinned ? tr("Unpin window") : tr("Pin window")} icon="pin" lit={pinned} onclick={onpin}/>
   <Knob label={other} icon={large ? "docked" : "large"} onclick={onlayout}/>
-  <Knob label={tr("Minimize")} icon="minimize" onclick={() => send({ kind: "minimize" })}/>
-  <Knob label={tr("Hide window")} icon="hide" onclick={onhide}/>
+  {#if !large}
+    <Knob label={tr("Minimize")} icon="minimize" onclick={() => send({ kind: "minimize" })}/>
+  {/if}
+  <Knob label={tr("Hide window")} icon="hide" tip="end" onclick={onhide}/>
 </header>
 
 <style>

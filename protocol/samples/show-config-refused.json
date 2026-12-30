@@ -29,7 +29,7 @@
   },
   {
    "name": "listen_key",
-   "title": "Shortcut",
+   "title": "Listening shortcut",
    "group": "voice",
    "kind": "keys",
    "value": [

@@ -1,34 +1,42 @@
 //! What the user sees and does on the agent's own thread, the one with the message loop: the overlay (a status
-//! line at the top, a ring where the agent is about to act, a subtitle at the bottom with the words heard), the
-//! tray icon and its menu, and the low-level hooks on the user's hand (their mouse moves and clicks; with --keys
-//! their keys too, the key they tap to be heard and Esc). The user is heard all the time from the start, until they
-//! turn it off: a tap on the key or a click on the tray icon ends it, then one starts a request and one stops it, and
-//! two quickly bring it back. The overlay lets every click through and is left out of the agent's own picture.
+//! line at the top, a ring where the agent is about to act, a subtitle at the bottom with the words heard; with the
+//! island, the status line and the words heard are the island's, and the overlay has the ring alone), the
+//! tray icon and its menu; and on a thread of their own the low-level hooks on the user's hand (their mouse moves and
+//! clicks, and unless --no-keys their keys too, the key they tap to be heard and Esc). The user is heard all the time
+//! from the start, as the setting has it, as on a Mac: a tap on the key or a click on the tray icon hears nothing at
+//! all, the next hears them again, and two quickly hear them all the time. The overlay lets every click through and
+//! is left out of the agent's own picture. The tray's menu is the window's side's (crate::app: window::menu, the Mac's
+//! menu bar's), with the keys' own items where the keys are watched; what the core shows goes to that side too, for
+//! the window, whose settings change the keys here too (App::changes_keys).
 
-use super::ask::ask;
-use super::input::{Input, MARK};
-use super::panel;
+use super::board;
+use super::input::{masked, Input, MARK};
+use super::own;
 use super::paint::{lettered, put, text_width};
-use super::screen::{pixels, scale, Dib};
+use super::screen::{pixels_of, scale, Dib};
+use crate::display::Display;
 use crate::agent::Agent;
+use crate::app::App;
 use crate::bridge;
 use crate::canvas::lay;
-use crate::hand::{CoreState, Outcome, Taps, TriggerKey, RIGHT_CTRL};
+use crate::hand::{Chord, CoreState, Outcome, Taps, TriggerKey, RIGHT_CTRL};
 use crate::keys;
 use crate::lang;
-use crate::model_menu::{self, Act, Entry};
 use crate::pose;
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
+use crate::signal;
 use crate::tray::{Look, TrayMark};
+use crate::window::{item, Happened};
 use crate::wire::{epoch, monotonic, Json};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -40,6 +48,10 @@ const WM_ESCAPE: u32 = WM_APP + 4;
 const WM_CAPTURED: u32 = WM_APP + 5;
 const WM_SHOWN: u32 = WM_APP + 6;
 const WM_VOICE: u32 = WM_APP + 7;       // the user speaks
+
+/// The ids of the keys' own items in the tray's menu (window::menu has the rest).
+const CHANGE_KEYS: &str = "keys";
+const RESET_KEYS: &str = "reset keys";
 
 const MOVE: usize = 1;              // the tray window's timer: the mark may look different
 
@@ -63,10 +75,13 @@ pub struct Ui {
     input: Arc<Input>,
     agent: OnceLock<Arc<Agent>>,
     shown: Mutex<Shown>,
+    on: Mutex<Option<Display>>,     // the display the overlay covers: the one in use
     trigger: Mutex<TriggerKey>,
     clicks: Mutex<Taps>,            // on the tray icon
     settings: Mutex<Settings>,
-    status: Mutex<Json>,            // what the core last said about its providers, for the menu
+    app: OnceLock<Arc<App>>,        // the window's side
+    items: Mutex<Vec<Value>>,       // the tray's menu as the window's side last gave it (window::menu)
+    windowed: AtomicBool,           // the window is there: its library loaded, and made
     last_move: Mutex<f64>,
     keys_watched: AtomicBool,
     tray: AtomicIsize,
@@ -79,20 +94,53 @@ fn settings_file() -> std::path::PathBuf {
     crate::place::home().join(crate::folder::WINDOW)
 }
 
-/// A setting changed, and kept for the next start.
-fn set(change: impl FnOnce(&mut Settings)) {
-    let mut s = ui().settings.lock().unwrap();
-    change(&mut s);
-    s.save(&settings_file());
-}
-
 pub fn init(input: Arc<Input>) {
     let s = Settings::load(&settings_file());
-    let _ = UI.set(Ui { input, agent: OnceLock::new(), shown: Mutex::new(Shown::default()),
+    let _ = UI.set(Ui { input, agent: OnceLock::new(), shown: Mutex::new(Shown::default()), on: Mutex::new(None),
                         trigger: Mutex::new(TriggerKey::new(&s.trigger)), clicks: Mutex::new(Taps::default()),
-                        settings: Mutex::new(s), status: Mutex::new(Json::new()),
+                        settings: Mutex::new(s), app: OnceLock::new(), items: Mutex::new(Vec::new()),
+                        windowed: AtomicBool::new(false),
                         last_move: Mutex::new(0.0), keys_watched: AtomicBool::new(false), tray: AtomicIsize::new(0),
                         overlay: AtomicIsize::new(0) });
+}
+
+/// The window's side (shell::open), once it is made: the core's messages go to it, and the tray's menu is its.
+pub fn hold(app: Arc<App>) {
+    if let Some(u) = UI.get() {
+        let _ = u.app.set(app);
+    }
+}
+
+pub fn app() -> Option<&'static Arc<App>> {
+    UI.get()?.app.get()
+}
+
+/// The tray's menu as the window's side has it now (window::menu), for the next time it is opened; from any thread.
+pub fn menu_now(items: Vec<Value>) {
+    if let Some(u) = UI.get() {
+        *u.items.lock().unwrap_or_else(PoisonError::into_inner) = items;
+    }
+}
+
+/// Whether the window is there (shell): without it, the tray's menu has none of the window's items.
+pub fn windowed(on: bool) {
+    if let Some(u) = UI.get() {
+        u.windowed.store(on, Ordering::Relaxed);
+    }
+}
+
+/// Kalino quits: its icon taken out of the tray first, which would stay there until the pointer went over it.
+pub fn quit() -> ! {
+    if let Some(u) = UI.get() {
+        let hwnd = HWND(u.tray.load(Ordering::Relaxed) as *mut _);
+        let data = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1,
+                                     ..Default::default() };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
+    crate::place::log("quit");
+    std::process::exit(0);
 }
 
 fn ui() -> &'static Ui {
@@ -112,27 +160,28 @@ fn post(to: &AtomicIsize, msg: u32, w: usize) {
     }
 }
 
-/// The overlay: {"status", "label", "ring": [x, y], "box": [x, y, w, h]} in logical units from the top left; {}
-/// clears; {"caption"} alone sets the subtitle and leaves the rest as it is. From any thread.
-pub fn show(what: &Json) {
+/// The overlay, over the display in use (`on`): {"status", "label", "ring": [x, y], "box": [x, y, w, h]} in pixels of
+/// the virtual screen; {} clears; {"caption"} alone sets the subtitle and leaves the rest as it is. With the window
+/// (the island), the ring alone. From any thread.
+pub fn show(what: &Json, on: &Display) {
     let Some(u) = UI.get() else { return };
+    *u.on.lock().unwrap_or_else(PoisonError::into_inner) = Some(on.clone());
+    if let Some(app) = u.app.get() {
+        app.show(what);                             // for the window (listening all the time is done there)
+    }
     if what.contains_key("config") {
-        took_config(u, what);                       // Kalino's settings: the keys and listening all the time
+        took_config(u, what);                       // Kalino's settings: the keys
         return;
     }
-    if let Some(line) = what.get("chat").and_then(Value::as_object) {
-        panel::add(line);                           // a line of the conversation: the panel's alone
-        return;
+    if what.contains_key("chat") || what.contains_key("providers") || what.contains_key("download") {
+        return;                                     // the window's alone
     }
-    if let Some(status) = what.get("providers").and_then(Value::as_object) {
-        *u.status.lock().unwrap() = status.clone(); // the core's providers: the menu's alone
-        return;
-    }
+    let island = u.windowed.load(Ordering::Relaxed);
     let now = monotonic();
     {
-        let mut s = u.shown.lock().unwrap();
+        let mut s = u.shown.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(text) = what.get("caption").and_then(Value::as_str) {
-            s.caption = text.to_string();
+            s.caption = if island { String::new() } else { text.to_string() };
             s.caption_until = now + CAPTION_STAYS;
             if what.len() == 1 {
                 drop(s);
@@ -145,7 +194,7 @@ pub fn show(what: &Json) {
         let status = what.get("status").and_then(Value::as_str).unwrap_or("");
         let label = what.get("label").and_then(Value::as_str).unwrap_or("");
         let state = what.get("state").and_then(Value::as_str).unwrap_or("");
-        s.line = if CoreState::idle(state) && label.is_empty() { String::new() } else {
+        s.line = if island || (CoreState::idle(state) && label.is_empty()) { String::new() } else {
             [status, label].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(&lang::tr(": ", &[]))
         };
         let acting = CoreState::acts(state);
@@ -163,7 +212,13 @@ pub fn show(what: &Json) {
 fn caption(text: &str) {
     let mut m = Json::new();
     m.insert("caption".into(), json!(text));
-    show(&m);
+    let Some(on) = ui().on.lock().unwrap_or_else(PoisonError::into_inner).clone().or_else(primary) else { return };
+    show(&m, &on);
+}
+
+/// The primary monitor, as a display.
+fn primary() -> Option<Display> {
+    super::screen::displays().into_iter().find(|d| d.main)
 }
 
 // ------------------------------------------------------------------ drawing
@@ -183,18 +238,30 @@ fn ring(canvas: &mut [u8], cw: i32, ch: i32, cx: f64, cy: f64, radius: f64, widt
     }
 }
 
-thread_local! {
-    static CANVAS: std::cell::RefCell<Option<Dib>> = const { std::cell::RefCell::new(None) };
+/// What the overlay shows: its box on the screen, its scale, the status line, the ring and the subtitle.
+#[derive(Clone, PartialEq)]
+struct Drawn {
+    at: (i32, i32, i32, i32),
+    scale: f64,
+    line: String,
+    ring: Option<(f64, f64)>,
+    caption: String,
 }
 
-/// The overlay drawn anew as things stand; on the agent's thread.
+thread_local! {
+    static CANVAS: std::cell::RefCell<Option<Dib>> = const { std::cell::RefCell::new(None) };
+    static DRAWN: std::cell::RefCell<Option<Drawn>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The overlay drawn anew where what it shows has changed since it was last drawn; on the agent's thread.
 fn render(hwnd: HWND) {
     let u = ui();
     let now = monotonic();
-    let (w, h) = pixels();
-    let s = scale();
+    let Some(on) = u.on.lock().unwrap_or_else(PoisonError::into_inner).clone().or_else(primary) else { return };
+    let (ox, oy, w, h) = pixels_of(&on);
+    let s = on.scale;
     let (line, ring_at, cap) = {
-        let mut sh = u.shown.lock().unwrap();
+        let mut sh = u.shown.lock().unwrap_or_else(PoisonError::into_inner);
         if sh.line_until.map_or(false, |t| now >= t) {
             sh.line.clear();
             sh.line_until = None;
@@ -207,17 +274,25 @@ fn render(hwnd: HWND) {
         }
         (sh.line.clone(), sh.ring, sh.caption.clone())
     };
+    let drawn = Drawn { at: (ox, oy, w, h), scale: s, line: line.clone(), ring: ring_at, caption: cap.clone() };
+    if DRAWN.with(|d| d.borrow().as_ref() == Some(&drawn)) {
+        return;
+    }
     CANVAS.with(|c| {
         let mut c = c.borrow_mut();
         if c.as_ref().map_or(true, |d| d.w != w || d.h != h) {
             *c = None;
             *c = Dib::new(w, h).ok();
-            unsafe {
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, w, h, SWP_NOACTIVATE);
+        }
+        unsafe {
+            let mut r = RECT::default();
+            let found = GetWindowRect(hwnd, &mut r).is_ok();
+            if !found || (r.left, r.top, r.right - r.left, r.bottom - r.top) != (ox, oy, w, h) {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), ox, oy, w, h, SWP_NOACTIVATE);
             }
         }
-        let Some(d) = c.as_ref() else { return };
-        let px = d.pixels();
+        let Some(d) = c.as_mut() else { return };
+        let px = d.pixels_mut();
         px.fill(0);
         let k = |v: f64| (v * s).round() as i32;
         if !line.is_empty() {
@@ -247,9 +322,10 @@ fn render(hwnd: HWND) {
             }
         }
         if let Some((x, y)) = ring_at {
-            ring(px, w, h, x * s, y * s, 18.0 * s, 3.0 * s);
+            ring(px, w, h, x - ox as f64, y - oy as f64, 18.0 * s, 3.0 * s);
         }
-        put(hwnd, d, (0, 0));
+        put(hwnd, d, (ox, oy));
+        DRAWN.with(|d| *d.borrow_mut() = Some(drawn));
     });
 }
 
@@ -354,25 +430,10 @@ impl Tray {
     }
 }
 
-/// Keys that are not seen, said in the conversation once a core first listens.
-fn said_how() {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !keys_watched() && !SAID.swap(true, Ordering::Relaxed) {
-        let mut line = Json::new();
-        for (k, v) in [("who", "note"), ("tone", "error"), ("text", hint().as_str())] {
-            line.insert(k.into(), json!(v));
-        }
-        panel::add(&line);
-    }
-}
-
 /// The tray icon and its words as things stand, added or shown anew.
 fn tray(hwnd: HWND, add: bool) {
     let Some(agent) = ui().agent.get() else { return };
     let s = agent.menu_state();
-    if s.connected {
-        said_how();
-    }
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, (scale() * 96.0) as u32) }.max(16);
     let look = Look { size, light: light_taskbar(), connected: s.connected, still: less_motion() };
     TRAY.with(|t| match t.try_borrow_mut() {
@@ -400,35 +461,30 @@ fn moved(hwnd: HWND, voice: bool) {
     });
 }
 
-/// Kalino's settings as the core keeps them (config): the keys tapped to be heard and whether all the time, done here.
-/// What an older agent's file kept of them goes to the core once, where the core has them at their defaults.
+/// Kalino's settings as the core keeps them (config): the keys tapped to be heard, done here (listening all the time
+/// is the window's side's: App::show). What an older agent's file kept of them goes to the core once, where the core
+/// has them at their defaults.
 fn took_config(u: &Ui, what: &Json) {
-    let keys: Vec<u16> = bridge::setting(what, bridge::LISTEN_KEY).and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|k| k.as_u64()).filter_map(|k| u16::try_from(k).ok()).collect())
-        .unwrap_or_default();
-    let always = bridge::setting(what, bridge::ALWAYS_LISTEN).and_then(Value::as_bool);
+    let keys = settings::keys_in(what);
     if !keys.is_empty() {
-        u.trigger.lock().unwrap().codes = keys.iter().copied().collect();
+        u.trigger.lock().unwrap_or_else(PoisonError::into_inner).set(&keys);
     }
     let older = {
-        let mut s = u.settings.lock().unwrap();
+        let mut s = u.settings.lock().unwrap_or_else(PoisonError::into_inner);
         if !keys.is_empty() {
             s.trigger = keys;
         }
-        s.always = always.or(s.always);
         if u.agent.get().is_some() { std::mem::take(&mut s.older) } else { Json::new() }
     };
+    said_keys();
     let Some(agent) = u.agent.get() else { return };
-    if always.is_some_and(|all| all != agent.ear.setting()) {     // the setting changed, never the microphone off
-        agent.ear.set_always(always.unwrap_or(true));
-    }
     if !older.is_empty() {
         for (name, value) in older {
             if bridge::at_default(what, &name) {
                 agent.inbox.post(bridge::configure(&name, value));
             }
         }
-        u.settings.lock().unwrap().save(&settings_file());
+        u.settings.lock().unwrap_or_else(PoisonError::into_inner).save(&settings_file());
     }
 }
 
@@ -440,16 +496,18 @@ fn keep_in_core(name: &str, value: Value) {
 }
 
 fn key_names() -> String {
-    let codes = ui().settings.lock().unwrap().trigger.clone();
-    codes.iter().map(|&c| keys::display_name(c)).collect::<Vec<_>>().join(&lang::tr(" or ", &[]))
+    let codes = ui().settings.lock().unwrap_or_else(PoisonError::into_inner).trigger.clone();
+    match Chord::of(&codes) {
+        Some(chord) => chord.name(),
+        None => codes.iter().map(|&c| keys::display_name(c)).collect::<Vec<_>>().join(&lang::tr(" or ", &[])),
+    }
 }
 
-/// What the menu says of the keys: which they are, or that they are not seen.
-fn hint() -> String {
-    if keys_watched() {
-        lang::tr("Shortcut: {keys}", &[("keys", &key_names())])
-    } else {
-        lang::tr("Shortcut unavailable", &[])
+/// The keys by their names, to the window (its settings show them so), where they are watched; none where they are
+/// not (--no-keys, or the hook could not be set), and the window lists no shortcut.
+fn said_keys() {
+    if let Some(app) = app() {
+        app.set_keys(&if keys_watched() { key_names() } else { String::new() });
     }
 }
 
@@ -469,16 +527,8 @@ fn listen(on: bool) {
     said_listening(agent);
 }
 
-/// The tray's Start and Stop listening: the user's own switch (Ear::listen), off hearing nothing at all.
-fn switched(on: bool) {
-    let Some(agent) = ui().agent.get() else { return };
-    agent.ear.listen(on);
-    said_listening(agent);
-}
-
 /// The user chose to be heard all the time, or not to be: kept by the core for the next start, and said on the screen.
 fn chose_always(on: bool) {
-    ui().settings.lock().unwrap().always = Some(on);
     keep_in_core(bridge::ALWAYS_LISTEN, json!(on));
     caption(&match on {
         false => lang::tr("Always listen: off", &[]),
@@ -486,250 +536,268 @@ fn chose_always(on: bool) {
     });
 }
 
-/// The trigger key tapped or the tray icon clicked, once or twice quickly.
+/// The trigger key tapped or the tray icon clicked, once or twice quickly (Ear::tapped).
 fn tapped(twice: bool) {
     let Some(agent) = ui().agent.get() else { return };
-    match agent.ear.tapped(twice) {
-        Some(always) => chose_always(always),
-        None => said_listening(agent),
+    if agent.ear.tapped(twice) {
+        chose_always(true);
+    } else {
+        said_listening(agent);
     }
 }
 
+/// The next key the user presses taken as the shortcut (WM_CAPTURED): the tray's Change shortcut…, and the settings'
+/// Change in the window. From any thread.
+fn change_keys() {
+    caption(&lang::tr("Press a new shortcut", &[]));
+    ui().trigger.lock().unwrap_or_else(PoisonError::into_inner).capturing = true;
+}
+
 fn set_keys(codes: Vec<u16>) {
-    ui().trigger.lock().unwrap().codes = codes.iter().copied().collect();
-    ui().settings.lock().unwrap().trigger = codes.clone();
+    ui().trigger.lock().unwrap_or_else(PoisonError::into_inner).set(&codes);
+    ui().settings.lock().unwrap_or_else(PoisonError::into_inner).trigger = codes.clone();
     keep_in_core(bridge::LISTEN_KEY, json!(codes));
     caption(&lang::tr("Shortcut: {keys}", &[("keys", &key_names())]));
+    said_keys();
+}
+
+/// The tray's menu: the window's side's items (window::menu), with the keys' own where they are watched (which they
+/// are, how to change them, and the default back) before checking for updates; without a window, none of its items.
+fn items() -> Vec<Value> {
+    let windowed = ui().windowed.load(Ordering::Relaxed);
+    let mut items: Vec<Value> = ui().items.lock().unwrap_or_else(PoisonError::into_inner).iter()
+        .filter(|i| windowed || ![item::SETTINGS, item::SHOW].contains(&i["id"].as_str().unwrap_or(""))).cloned()
+        .collect();
+    if keys_watched() {
+        let at = items.iter().position(|i| i["id"] == item::UPDATE).unwrap_or(items.len());
+        let own = [json!({"label": lang::tr("Shortcut: {keys}", &[("keys", &key_names())])}),
+                   json!({"id": CHANGE_KEYS, "label": lang::tr("Change shortcut…", &[])}),
+                   json!({"id": RESET_KEYS, "label": lang::tr("Reset shortcut", &[])}),
+                   json!({"separator": true})];
+        items.splice(at..at, own);
+    }
+    items
 }
 
 fn menu(hwnd: HWND) {
-    let Some(agent) = ui().agent.get() else { return };
-    let s = agent.menu_state();
-    unsafe {
+    let items = items();
+    let picked = unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
-            let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
-        };
-        let status = ui().status.lock().unwrap().clone();
-        let mut acts = Vec::new();
-        build(m, &model_menu::entries(&status), &mut acts);
-        add(MF_SEPARATOR, 0, "");
-        add(MF_STRING | MF_GRAYED, 0, &hint());
-        add(MF_STRING | MF_GRAYED, 0, &s.line());
-        add(MF_SEPARATOR, 0, "");
-        add(MF_STRING, 1, &s.listen_title());
-        add(MF_STRING | if s.always { MF_CHECKED } else { MF_UNCHECKED }, 2, &lang::tr("Always listen", &[]));
-        add(MF_STRING, 3, &lang::tr("Stop", &[]));
-        add(MF_SEPARATOR, 0, "");
-        add(MF_STRING, 7, &lang::tr(if panel::shown() { "Hide window" } else { "Show window" }, &[]));
-        add(MF_SEPARATOR, 0, "");
-        if keys_watched() {
-            add(MF_STRING, 4, &lang::tr("Change shortcut…", &[]));
-            add(MF_STRING, 5, &lang::tr("Reset shortcut", &[]));
-            add(MF_SEPARATOR, 0, "");
+        for (n, i) in items.iter().enumerate() {
+            let label = HSTRING::from(i["label"].as_str().unwrap_or(""));
+            let _ = match (i["id"].as_str(), i["checked"].as_bool()) {
+                _ if i.get("separator").is_some() => AppendMenuW(m, MF_SEPARATOR, 0, None),
+                (Some(_), on) => AppendMenuW(m, MF_STRING | if on == Some(true) { MF_CHECKED } else { MF_UNCHECKED },
+                                             n + 1, &label),
+                (None, _) => AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &label),
+            };
         }
-        let newer = model_menu::update(&status);
-        if !newer.is_empty() {
-            build(m, &newer, &mut acts);
-            add(MF_SEPARATOR, 0, "");
-        }
-        add(MF_STRING, 6, &lang::tr("Quit Kalino", &[]));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(hwnd);
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(m);
-        match id {
-            1 => switched(!agent.ear.hears()),
-            2 => {
-                let always = !agent.ear.always();
-                agent.ear.set_always(always);          // off leaves hearing for now as it is (protocol/: always)
-                chose_always(always);
-            }
-            3 => {
-                listen(false);
-                agent.hand.escaped(monotonic());              // as Esc: the core stops what is under way
-            }
-            4 => {
-                caption(&lang::tr("Press a new shortcut", &[]));
-                ui().trigger.lock().unwrap().capturing = true;
-            }
-            5 => set_keys(vec![RIGHT_CTRL]),
-            7 => {
-                let on = !panel::shown();
-                panel::show(on);
-                set(|s| s.panel = on);
-            }
-            n if n >= FIRST_ACT && n - FIRST_ACT < acts.len() => act(&agent, &acts[n - FIRST_ACT]),
-            6 => quit(hwnd, "quit from the tray menu"),
-            _ => {}
-        }
-    }
-}
-
-const FIRST_ACT: usize = 100;        // the menu ids of the model part's choices, from here up
-
-/// The model part of the menu put into `m`: a line to read as a grey item, a header too, a choice as an item whose
-/// id finds its act in `acts`.
-fn build(m: HMENU, entries: &[Entry], acts: &mut Vec<Act>) {
-    unsafe {
-        for e in entries {
-            match e {
-                Entry::Text { text, .. } | Entry::Header(text) => {
-                    let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &HSTRING::from(text.as_str()));
-                }
-                Entry::Separator => {
-                    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-                }
-                Entry::Item { title, checked, act } => {
-                    let mut flags = MF_STRING | if *checked { MF_CHECKED } else { MF_UNCHECKED };
-                    let id = match act {
-                        Some(a) => {
-                            acts.push(a.clone());
-                            FIRST_ACT + acts.len() - 1
-                        }
-                        None => {
-                            flags |= MF_GRAYED;
-                            0
-                        }
-                    };
-                    let _ = AppendMenuW(m, flags, id, &HSTRING::from(title.as_str()));
-                }
-                Entry::Sub { title, checked, entries } => {
-                    let Ok(sub) = CreatePopupMenu() else { continue };
-                    build(sub, entries, acts);
-                    let flags = MF_POPUP | if *checked { MF_CHECKED } else { MF_UNCHECKED };
-                    let _ = AppendMenuW(m, flags, sub.0 as usize, &HSTRING::from(title.as_str()));
-                }
+        id.checked_sub(1).and_then(|n| items.get(n)).and_then(|i| i["id"].as_str()).map(str::to_string)
+    };
+    match picked.as_deref() {
+        Some(CHANGE_KEYS) => change_keys(),
+        Some(RESET_KEYS) => set_keys(vec![RIGHT_CTRL]),
+        Some(id) => {
+            if let Some(app) = app() {
+                app.happened(Happened::Menu(id.to_string()));
             }
         }
-    }
-}
-
-/// A choice in the model part done: its event to the core, after the boxes asking for what it needs (one each; a
-/// box cancelled drops the choice).
-fn act(agent: &Agent, a: &Act) {
-    match a {
-        Act::Post(event) => agent.inbox.post(event.clone()),
-        Act::Ask { provider, title, fields, then } => {
-            let mut given = Vec::new();
-            for f in fields {
-                let q = model_menu::question(title, f);
-                let Some(v) = ask(&q).and_then(|typed| model_menu::given(&q, &typed)) else { return };
-                given.push((f.get("name").and_then(Value::as_str).unwrap_or("").to_string(), v));
-            }
-            agent.inbox.post(model_menu::answered(provider, *then, &given));
-        }
+        None => {}
     }
 }
 
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// The message kalino stop and the core that started the agent send its tray window to quit (signal).
-static QUIT_ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static OPENED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static QUITTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Kalino quit as its menu's Quit does: the tray icon taken away first, so that none is left behind.
-fn quit(hwnd: HWND, why: &str) -> ! {
-    let data = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1,
-                                 ..Default::default() };
-    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
-    crate::place::log(why);
-    std::process::exit(0);
+/// A callback's work, kept from unwinding into Windows: a panic in it is logged, and `instead` comes back.
+fn guarded<T>(what: &str, instead: T, work: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        crate::place::log(&format!("{what} panicked; it goes on"));
+        instead
+    })
 }
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    guarded("the tray's window", LRESULT(0), || tray_message(hwnd, msg, w, l))
+}
+
+fn tray_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_TRAY => {
             let event = (l.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP {
                 menu(hwnd);
             } else if event == WM_LBUTTONUP {               // a double click is two of these
-                let click = ui().clicks.lock().unwrap().tap(monotonic());
+                let click = ui().clicks.lock().unwrap_or_else(PoisonError::into_inner).tap(monotonic());
                 tapped(click == Outcome::Twice);
             }
         }
         WM_REFRESH | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => tray(hwnd, false),    // the taskbar's colour and size too
         WM_TIMER if w.0 == MOVE => moved(hwnd, false),
         WM_VOICE => moved(hwnd, true),
-        WM_TAPPED => tapped(w.0 == 1),
+        WM_TAPPED => {
+            if w.0 == 2 {                               // a shortcut of Alt or Win with a key: their release masked
+                masked();
+            }
+            tapped(w.0 == 1);
+        }
         WM_ESCAPE => {
             if ui().agent.get().map_or(false, |a| a.ear.listening()) {
                 listen(false);
             }
         }
         WM_CAPTURED => {
-            let vk = w.0 as u16;
-            if vk == 0x1B {
-                caption("");
-            } else if TriggerKey::typing(vk) {
-                caption(&lang::tr("{key} can't be a shortcut", &[("key", &keys::display_name(vk))]));
-            } else {
-                set_keys(vec![vk]);
+            let codes = std::mem::take(&mut *CAPTURED.lock().unwrap_or_else(PoisonError::into_inner));
+            match codes[..] {
+                [] => {}
+                [0x1B] => caption(""),
+                [vk] if TriggerKey::typing(vk) => {
+                    caption(&lang::tr("{key} can't be a shortcut", &[("key", &keys::display_name(vk))]));
+                }
+                _ if Chord::of(&codes).is_some_and(|c| c.types()) => {
+                    let name = Chord::of(&codes).map(|c| c.name()).unwrap_or_default();
+                    caption(&lang::tr("{key} can't be a shortcut", &[("key", &name)]));
+                }
+                _ => set_keys(codes),
             }
         }
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => tray(hwnd, true),
-        m if m != 0 && m == QUIT_ASKED.load(Ordering::Relaxed) => quit(hwnd, "quit as asked"),
+        m if m != 0 && m == OPENED.load(Ordering::Relaxed) => {
+            if let Some(app) = app() {
+                app.open(None);
+            }
+        }
+        m if m != 0 && m == QUITTED.load(Ordering::Relaxed) => match app() {
+            Some(app) => app.quit(),
+            None => quit(),
+        },
         _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
     LRESULT(0)
 }
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match msg {
+    guarded("the overlay", LRESULT(0), || match msg {
         WM_SHOWN | WM_TIMER | WM_DISPLAYCHANGE => {
+            if msg == WM_DISPLAYCHANGE {
+                DRAWN.with(|d| *d.borrow_mut() = None);
+            }
             render(hwnd);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
-    }
+    })
 }
 
 // ------------------------------------------------------------------ the user's hand
 
+/// The keys the capture took (TriggerKey's Captured), for the tray's thread to make the shortcut (WM_CAPTURED).
+static CAPTURED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
+    let kept = code == HC_ACTION as i32 && guarded("the keyboard hook", false, || {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-        if k.dwExtraInfo != MARK {
-            seen_key(k.vkCode as u16, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN));
-        }
+        let (vk, down) = (k.vkCode as u16, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN));
+        hooked(vk, down);
+        k.dwExtraInfo != MARK && seen_key(vk, down)
+    });
+    if kept {
+        return LRESULT(1);                              // the shortcut's key: not the app's in front
     }
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-fn seen_key(vk: u16, down: bool) {
+/// How long after the hook saw a key its copy from the window may come.
+const COPY_WITHIN: f64 = 0.5;
+
+/// The keys the hook saw lately, the agent's own too (key, down, when, whether the window's copy of it came): each one
+/// stands for one copy from the window (key_in_window), never for a second press.
+static HOOKED: Mutex<Vec<(u16, bool, f64, bool)>> = Mutex::new(Vec::new());
+
+fn hooked(vk: u16, down: bool) {
+    let mut h = HOOKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if down && h.iter().rev().find(|r| r.0 == vk).is_some_and(|r| r.1) {
+        return;                                         // held down: a repeat, which the window does not send
+    }
+    h.push((vk, down, monotonic(), false));
+    if h.len() > 16 {
+        h.remove(0);
+    }
+}
+
+/// A key pressed in Kalino's own window, as its page saw it: the hook misses keys typed there once the window is in
+/// front, so one it has not seen goes as the hook's would; the copy of one it saw is taken once, as the hook took it.
+fn key_in_window(code: &str, down: bool) {
+    let Some(vk) = keys::vk_of_code(code) else { return };
+    let now = monotonic();
+    {
+        let mut h = HOOKED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(r) = h.iter_mut().find(|r| r.0 == vk && r.1 == down && !r.3 && now - r.2 < COPY_WITHIN) {
+            r.3 = true;
+            return;
+        }
+    }
+    seen_key(vk, down);
+}
+
+/// A key pressed or let go, as the hook saw it; whether it is the shortcut's own, kept from the app in front.
+fn seen_key(vk: u16, down: bool) -> bool {
     let u = ui();
-    let Some(agent) = u.agent.get() else { return };
+    let Some(agent) = u.agent.get() else { return false };
     let now = monotonic();
     let (outcome, repeat) = {
-        let mut t = u.trigger.lock().unwrap();
+        let mut t = u.trigger.lock().unwrap_or_else(PoisonError::into_inner);
+        if down {
+            t.let_go(board::down);
+        }
         let repeat = down && t.repeating(vk);
         (if down { t.key_down(vk, now) } else { t.key_up(vk, now) }, repeat)
     };
     match outcome {
         Outcome::Fired => post(&u.tray, WM_TAPPED, 0),
         Outcome::Twice => post(&u.tray, WM_TAPPED, 1),
-        Outcome::Captured(vk) => post(&u.tray, WM_CAPTURED, vk as usize),
+        Outcome::Chord => {                             // masked on the tray's thread, not in the hook
+            let mask = u.trigger.lock().unwrap_or_else(PoisonError::into_inner).chord.as_ref()
+                .is_some_and(|c| c.mods.iter().any(|&m| matches!(m, 0x12 | 0x5B)));
+            post(&u.tray, WM_TAPPED, if mask { 2 } else { 0 });
+            return true;
+        }
+        Outcome::Swallowed => return true,
+        Outcome::Captured(codes) => {
+            *CAPTURED.lock().unwrap_or_else(PoisonError::into_inner) = codes;
+            post(&u.tray, WM_CAPTURED, 0);
+        }
         Outcome::Mine => {}
         Outcome::None => {
             if !down || repeat || keys::is_modifier_vk(vk) {
-                return;                                 // a modifier alone changes nothing on the screen
+                return false;                           // a modifier alone changes nothing on the screen
             }
             if vk == 0x1B {
                 agent.hand.escaped(now);
                 post(&u.tray, WM_ESCAPE, 0);
-            } else {
+            } else if !own::in_front() {                // typing in Kalino's window is not the user's hand on the work
                 agent.hand.moved(true);
             }
         }
     }
+    false
 }
 
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        let m = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
-        if m.dwExtraInfo != MARK {
-            seen_mouse(w.0 as u32, m.pt);
-        }
+        guarded("the mouse hook", (), || {
+            let m = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
+            if m.dwExtraInfo != MARK {
+                seen_mouse(w.0 as u32, m.pt);
+            }
+        });
     }
     unsafe { CallNextHookEx(None, code, w, l) }
 }
@@ -737,22 +805,20 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 fn seen_mouse(event: u32, pt: POINT) {
     let u = ui();
     let Some(agent) = u.agent.get() else { return };
-    if panel::contains(pt.x, pt.y) {
-        panel::hand_back();                         // the panel takes the user's clicks and scrolls again
-        return;                                     // and moving on it is not the user's hand on the agent's work
-    }
+    if own::contains(pt.x, pt.y) {
+        return;                                     // moving and clicking on Kalino's window is not the user's hand on
+    }                                               // the agent's work
     match event {
         WM_MOUSEMOVE => {
             let now = monotonic();
             {
-                let mut last = u.last_move.lock().unwrap();
+                let mut last = u.last_move.lock().unwrap_or_else(PoisonError::into_inner);
                 if now - *last < EVERY {
                     return;
                 }
-                let s = scale();
-                let (x, y) = (pt.x as f64 / s, pt.y as f64 / s);
+                let (x, y, near) = (pt.x as f64, pt.y as f64, MOVED * scale());
                 let left = u.input.placed();
-                if (x - left.0).abs() <= MOVED && (y - left.1).abs() <= MOVED {
+                if (x - left.0).abs() <= near && (y - left.1).abs() <= near {
                     return;
                 }
                 *last = now;
@@ -778,17 +844,42 @@ fn window(class: PCWSTR, proc_: WNDPROC, ex: WINDOW_EX_STYLE, style: WINDOW_STYL
     }
 }
 
-/// The agent's thread: the overlay, the tray icon and the hooks (the keyboard's only with `keys`: enterprise
-/// antivirus takes a program that watches every key for a key logger), then the message loop. Never returns.
+/// The hooks on the user's hand, the keyboard's with `keys` (--no-keys leaves it out, for an antivirus that takes a
+/// program watching every key for a key logger), on a thread of their own that does nothing else: every key and every
+/// move of the mouse on the desktop waits until a hook has returned, so it never waits on the overlay or the tray here,
+/// and Windows, which takes away a hook slow to return without a word, has no cause to. Whether each was set: the
+/// keyboard's, the mouse's.
+fn hooks(keys: bool) -> (bool, bool) {
+    let (set, sets) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().name("kalino-hooks".into()).spawn(move || unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let keyed = keys && SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(instance), 0).is_ok();
+        let moused = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(instance), 0).is_ok();
+        let _ = set.send((keyed, moused));
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {   // the hooks are called in here
+            DispatchMessageW(&msg);
+        }
+    });
+    if started.is_err() {
+        return (false, false);
+    }
+    sets.recv().unwrap_or((false, false))
+}
+
+/// The agent's thread: the overlay, the tray icon and the hooks (hooks), then the message loop. Never returns.
 pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
     let u = ui();
     let _ = u.agent.set(agent.clone());
-    agent.ear.set_always(u.settings.lock().unwrap().hears_always());
-    let (w, h) = pixels();
+    agent.ear.set_always(true);                     // all the time, until the core says otherwise (config)
+    let (_, _, w, h) = primary().as_ref().map_or((0, 0, 1, 1), pixels_of);
     let overlay = window(w!("KalinoOverlay"), Some(overlay_proc),
                          WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                          WS_POPUP, (w, h));
-    let tray_window = window(w!("KalinoTray"), Some(tray_proc), WINDOW_EX_STYLE(0), WS_OVERLAPPED, (0, 0));
+    // by its class, Kalino's other programs ask it for the window or to quit (signal)
+    let class = HSTRING::from(signal::TRAY_CLASS);
+    let tray_window = window(PCWSTR(class.as_ptr()), Some(tray_proc), WINDOW_EX_STYLE(0), WS_OVERLAPPED, (0, 0));
     u.overlay.store(overlay.0 as isize, Ordering::Relaxed);
     u.tray.store(tray_window.0 as isize, Ordering::Relaxed);
     unsafe {
@@ -801,37 +892,43 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
         SetTimer(Some(overlay), 1, 250, None);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
-        QUIT_ASKED.store(RegisterWindowMessageW(&HSTRING::from(crate::signal::QUIT)), Ordering::Relaxed);
-        let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        if keys {
-            if SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(instance), 0).is_ok() {
-                u.keys_watched.store(true, Ordering::Relaxed);
-                agent.hand.hearing();
-            } else {
-                crate::place::log("the keyboard hook could not be set: no trigger key, no Esc");
-            }
+        OPENED.store(RegisterWindowMessageW(&HSTRING::from(signal::OPEN)), Ordering::Relaxed);
+        QUITTED.store(RegisterWindowMessageW(&HSTRING::from(signal::QUIT)), Ordering::Relaxed);
+    }
+    let (keyboard_set, mouse_set) = hooks(keys);
+    if keyboard_set {
+        u.keys_watched.store(true, Ordering::Relaxed);
+        agent.hand.hearing();
+        if let Some(app) = app() {
+            app.changes_keys(change_keys);          // the settings' Change in the window
+            app.sees_keys_in_window(key_in_window);
         }
-        let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(instance), 0);
-        if m.is_err() {
-            crate::place::log("the mouse hook could not be set: the user's hand is not watched");
-        }
+    } else if keys {
+        crate::place::log("the keyboard hook could not be set: no trigger key, no Esc");
+    }
+    if !mouse_set {
+        crate::place::log("the mouse hook could not be set: the user's hand is not watched");
     }
     let tw = tray_window.0 as isize;
     agent.loudness.heard(Box::new(|level| if level >= pose::SPEAKING {
         post(&ui().tray, WM_VOICE, 0);
     }));
-    *agent.on_change.lock().unwrap() = Some(Arc::new(move || unsafe {
-        let _ = PostMessageW(Some(HWND(tw as *mut _)), WM_REFRESH, WPARAM(0), LPARAM(0));
+    let before = agent.on_change.lock().unwrap_or_else(PoisonError::into_inner).take();   // the window's: told too
+    *agent.on_change.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(move || {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(tw as *mut _)), WM_REFRESH, WPARAM(0), LPARAM(0));
+        }
+        if let Some(b) = &before {
+            b();
+        }
     }));
-    let (shows, place) = {
-        let s = u.settings.lock().unwrap();
-        (s.panel, s.place)
-    };
-    panel::create(place, panel::Asks { menu: || menu(HWND(ui().tray.load(Ordering::Relaxed) as *mut _)),
-                                       placed: |at| set(|s| s.place = at) });
-    panel::show(shows);
+    said_keys();
     tray(tray_window, true);
-    crate::place::log(&format!("the screen is {w} by {h} pixels at {:.2} pixels a unit", scale()));
+    for d in super::screen::displays() {
+        let primary = if d.main { ", the primary one" } else { "" };
+        crate::place::log(&format!("display {} is {} by {} pixels at ({}, {}), {:.2} pixels a unit{primary}", d.id, d.w,
+                                   d.h, d.x, d.y, d.scale));
+    }
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

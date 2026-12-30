@@ -23,13 +23,18 @@ pub enum HostEvent {
     Permissions,                                // open where a permission is given ("open": its key)
     Listen,                                     // start or stop hearing the user ("on")
     Drag,                                       // move the window with the pointer, from a press on its head
+    Unfold,                                     // from the island: show the window again
+    Fit,                                        // from the island: its size ("width", "height")
     Folder,                                     // choose a folder setting's folder ("name") in the system's chooser
+    Shortcut,                                   // take the next key pressed as the shortcut to be heard by
+    Key,                                        // a key pressed in the window ("code", "down")
 }
 
 impl HostEvent {
-    pub const ALL: [HostEvent; 9] = [HostEvent::Stop, HostEvent::Quit, HostEvent::Hide, HostEvent::Minimize,
-                                     HostEvent::Layout, HostEvent::Permissions, HostEvent::Listen, HostEvent::Drag,
-                                     HostEvent::Folder];
+    pub const ALL: [HostEvent; 13] = [HostEvent::Stop, HostEvent::Quit, HostEvent::Hide, HostEvent::Minimize,
+                                      HostEvent::Layout, HostEvent::Permissions, HostEvent::Listen, HostEvent::Drag,
+                                      HostEvent::Unfold, HostEvent::Fit, HostEvent::Folder, HostEvent::Shortcut,
+                                      HostEvent::Key];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -41,7 +46,11 @@ impl HostEvent {
             HostEvent::Permissions => "permissions",
             HostEvent::Listen => "listen",
             HostEvent::Drag => "drag",
+            HostEvent::Unfold => "unfold",
+            HostEvent::Fit => "fit",
             HostEvent::Folder => "folder",
+            HostEvent::Shortcut => "shortcut",
+            HostEvent::Key => "key",
         }
     }
 
@@ -94,6 +103,13 @@ pub fn at_default(message: &Json, name: &str) -> bool {
     let item = message.get("config").and_then(Value::as_array)
         .and_then(|items| items.iter().find(|i| i.get("name").and_then(Value::as_str) == Some(name)));
     item.is_some_and(|i| i.get("value").is_some() && i.get("value") == i.get("default"))
+}
+
+/// The later version a providers message names for Kalino's update (protocol/schema.json, status's update), which its
+/// item updates to: empty where it names none; None for a message that is no providers message.
+pub fn newer(message: &Json) -> Option<String> {
+    let status = message.get(Shown::Providers.name())?;
+    Some(status.get("update").and_then(|u| u.get("version")).and_then(Value::as_str).unwrap_or("").to_string())
 }
 
 /// The event that has the core keep a setting at `value` (protocol/schema.json, configure).
@@ -239,6 +255,14 @@ pub fn folder(ui: Option<&str>, program: &Path, here: &Path) -> PathBuf {
     }
     let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
     real.parent().unwrap_or(Path::new("/")).join("ui")
+}
+
+/// Whether the page is in its folder (folder), its index.html there; else the line that says where it was looked for.
+pub fn page_there(folder: &Path) -> Result<(), String> {
+    if folder.join("index.html").is_file() {
+        return Ok(());
+    }
+    Err(format!("The window's page is not at {} ({UI_VARIABLE} names its folder): no window", folder.display()))
 }
 
 /// A path with its "." and ".." parts worked out, as written (no link followed).

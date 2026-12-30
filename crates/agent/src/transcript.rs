@@ -1,14 +1,11 @@
-//! The conversation as the panel shows it, the same rules as the Mac's (client/mac/Sources/KalinoCore/Transcript.swift
-//! and ChatPanel.add): the user's words in one line for one stretch of talk, however many pieces the recognizer cut
-//! it into (each piece with a key of its own, its words so far again as more come); anything else ends the stretch,
-//! the user's words after it going in a new line with only what the lines above do not already show. Any other line
-//! with the key of an earlier one rewrites that one where it is (how far a long reply has come).
+//! The user's words as a page shows them (client/ui's transcript.ts), the same rules as the Mac's
+//! (tests/swift/KalinoCoreTests/Transcript.swift): in one line for one stretch of talk, however many pieces the recognizer cut it
+//! into (each piece with a key of its own, its words so far again as more come); anything else ends the stretch, the
+//! user's words after it going in a new line with only what the lines above do not already show. Compiled for the tests
+//! alone: the measure the bridge's tests replay what it keeps for a page against (bridge::ShowLog), checked itself
+//! against the cases every platform's conversation is (tests/data/transcript.json).
 
-use crate::wire::Json;
-use serde_json::Value;
 use std::collections::HashMap;
-
-const MOST: usize = 2000;           // lines kept; past it the oldest quarter goes
 
 /// The user's words, one stretch of talk at a time.
 #[derive(Default)]
@@ -75,58 +72,5 @@ impl Transcript {
             None => self.pieces.push((key.into(), words)),
         }
         Some((joined(&self.pieces.iter().map(|p| p.1.as_str()).collect::<Vec<_>>()), last))
-    }
-}
-
-/// One line of the conversation: who says it ("user", "assistant" or "note"), its words, what is under them (an
-/// assistant's step) and its tone (a note's: "tip", "ok", "wait", "error" or none).
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct Line {
-    pub who: String,
-    pub text: String,
-    pub detail: String,
-    pub tone: String,
-}
-
-/// Every line of the session, as the core sends them (POST /show {"chat": {...}}).
-#[derive(Default)]
-pub struct Conversation {
-    pub lines: Vec<Line>,
-    keyed: HashMap<String, usize>,
-    talk: Transcript,
-}
-
-impl Conversation {
-    /// A line: {"who", "text", "key"?, "detail"?, "tone"?}. Whether the conversation changed.
-    pub fn add(&mut self, line: &Json) -> bool {
-        let s = |k: &str| line.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let (who, text, key) = (s("who"), s("text"), s("key"));
-        if text.is_empty() {
-            return false;
-        }
-        let made = Line { who: if who.is_empty() { "note".into() } else { who }, text, detail: s("detail"), tone: s("tone") };
-        if made.who == "user" {
-            let Some((words, last)) = self.talk.hear(&made.text, &key) else { return false };
-            let shown = Line { text: words, ..made };
-            match (last, self.lines.last_mut()) {
-                (true, Some(l)) => *l = shown,
-                _ => self.lines.push(shown),
-            }
-        } else if let Some(&at) = (!key.is_empty()).then(|| self.keyed.get(&key)).flatten() {
-            self.lines[at] = made;
-        } else {
-            self.talk.broken();
-            self.lines.push(made);
-            if !key.is_empty() {
-                self.keyed.insert(key, self.lines.len() - 1);
-            }
-        }
-        if self.lines.len() > MOST {
-            let gone = MOST / 4;
-            self.lines.drain(..gone);
-            self.keyed.retain(|_, at| *at >= gone);
-            self.keyed.values_mut().for_each(|at| *at -= gone);
-        }
-        true
     }
 }

@@ -298,6 +298,12 @@ impl Net {
     }
 }
 
+/// What a load begun on a thread of its own gave (sessions are opened side by side: ONNX Runtime reads and optimizes
+/// each graph on the thread that opens it); a thread that panicked gave no session.
+pub fn joined<T>(load: std::thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
+    load.join().unwrap_or_else(|_| Err("a model's load panicked".into()))
+}
+
 /// A float tensor's shape and values among a run's outputs.
 pub fn floats<'a>(out: &'a SessionOutputs<'_>, name: &str) -> Result<(Vec<usize>, &'a [f32]), String> {
     let value = out.get(name).ok_or_else(|| format!("no output {name}"))?;

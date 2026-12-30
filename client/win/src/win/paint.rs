@@ -1,11 +1,11 @@
-//! Lettering and Windows' own icons set by GDI as shapes (how much of each pixel they cover), for canvas.rs to lay in a
-//! colour, words written across a picture, and a window's pixels put on the screen.
+//! Lettering set by GDI as shapes (how much of each pixel they cover), for canvas.rs to lay in a colour, words written
+//! across a picture, and a window's pixels put on the screen.
 
-use super::screen::{scale, Dib};
+use super::screen::Dib;
 use crate::canvas::{fill, tint};
-use crate::chat::Letters;
 use crate::frame::Frame;
 use crate::mark::Shape;
+use std::cell::RefCell;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -18,7 +18,6 @@ fn shape(d: &Dib) -> Shape {
 }
 
 const TEXT: PCWSTR = w!("Microsoft YaHei UI");
-const SYMBOLS: PCWSTR = w!("Segoe MDL2 Assets");     // Windows' own icons, in every Windows from 10 on
 
 fn face(px: i32, weight: i32, name: PCWSTR) -> HFONT {
     unsafe {
@@ -27,20 +26,32 @@ fn face(px: i32, weight: i32, name: PCWSTR) -> HFONT {
     }
 }
 
-pub fn font(px: i32) -> HFONT {
-    face(px, 500, TEXT)
+/// A font of GDI's, deleted when it goes.
+pub struct Font(pub HFONT);
+
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.0.into());
+        }
+    }
 }
 
-pub fn font_weight(px: i32, weight: i32) -> HFONT {
-    face(px, weight, TEXT)
+pub fn font(px: i32) -> Font {
+    Font(face(px, 500, TEXT))
+}
+
+pub fn font_weight(px: i32, weight: i32) -> Font {
+    Font(face(px, weight, TEXT))
 }
 
 /// Text on one line, `pad` pixels round it.
 pub fn lettered(text: &str, px: i32, pad: (i32, i32)) -> Option<Shape> {
-    letters(text, font(px), pad)
+    letters(text, &font(px), pad)
 }
 
-fn letters(text: &str, f: HFONT, pad: (i32, i32)) -> Option<Shape> {
+fn letters(text: &str, f: &Font, pad: (i32, i32)) -> Option<Shape> {
+    let f = f.0;
     unsafe {
         let probe = Dib::new(1, 1).ok()?;
         let old = SelectObject(probe.dc, f.into());
@@ -55,13 +66,36 @@ fn letters(text: &str, f: HFONT, pad: (i32, i32)) -> Option<Shape> {
         let _ = ExtTextOutW(d.dc, pad.0, pad.1, ETO_OPTIONS(0), None, PCWSTR(units.as_ptr()), units.len() as u32, None);
         let _ = GdiFlush();
         SelectObject(d.dc, old);
-        let _ = DeleteObject(f.into());
         Some(shape(&d))
     }
 }
 
+thread_local! {
+    /// A device context to measure text in, with the font of the size last measured selected.
+    static MEASURE: RefCell<Option<(HDC, i32, Font)>> = const { RefCell::new(None) };
+}
+
+/// How wide text on one line is, in pixels.
 pub fn text_width(text: &str, px: i32) -> i32 {
-    lettered(text, px, (0, 0)).map_or(0, |d| d.w)
+    MEASURE.with(|m| {
+        let mut m = m.borrow_mut();
+        let dc = match m.as_ref() {
+            Some((dc, ..)) => *dc,
+            None => unsafe { CreateCompatibleDC(None) },
+        };
+        if dc.is_invalid() {
+            return 0;
+        }
+        if m.as_ref().is_none_or(|(_, size, _)| *size != px) {
+            let f = font(px);
+            unsafe { SelectObject(dc, f.0.into()) };
+            *m = Some((dc, px, f));                 // the font before is deleted once it is no longer selected
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
+        let _ = unsafe { GetTextExtentPoint32W(dc, &units, &mut size) };
+        size.cx
+    })
 }
 
 fn wrapped(text: &str, px: i32, width: i32, bold: bool) -> Option<Shape> {
@@ -69,7 +103,8 @@ fn wrapped(text: &str, px: i32, width: i32, bold: bool) -> Option<Shape> {
         return None;
     }
     unsafe {
-        let f = if bold { font_weight(px, 650) } else { font(px) };
+        let chosen = if bold { font_weight(px, 650) } else { font(px) };
+        let f = chosen.0;
         let probe = Dib::new(1, 1).ok()?;
         let old = SelectObject(probe.dc, f.into());
         let mut units: Vec<u16> = text.encode_utf16().collect();
@@ -85,28 +120,15 @@ fn wrapped(text: &str, px: i32, width: i32, bold: bool) -> Option<Shape> {
         DrawTextW(d.dc, &mut units, &mut at, how);
         let _ = GdiFlush();
         SelectObject(d.dc, old);
-        let _ = DeleteObject(f.into());
         Some(shape(&d))
     }
 }
 
-/// GDI's lettering, for the conversation panel.
-pub struct Gdi;
-
-impl Letters for Gdi {
-    fn wrapped(&self, text: &str, px: i32, width: i32, bold: bool) -> Option<Shape> {
-        wrapped(text, px, width, bold)
-    }
-
-    fn icon(&self, code: char, px: i32) -> Option<Shape> {
-        letters(&code.to_string(), face(px, 400, SYMBOLS), (0, 0))
-    }
-}
-
-/// A picture darkened, as Windows darkens the screen behind a question of its own, with `words` on a white box across it.
-pub fn covered(mut f: Frame, words: &str) -> Frame {
+/// A picture darkened, as Windows darkens the screen behind a question of its own, with `words` on a white box across
+/// it, drawn at `s` pixels a logical unit (the display's).
+pub fn covered(mut f: Frame, words: &str, s: f64) -> Frame {
     f.pixels.iter_mut().for_each(|v| *v = (*v as u32 * 2 / 5) as u8);
-    let (w, h, s) = (f.width as i32, f.height as i32, scale());
+    let (w, h) = (f.width as i32, f.height as i32);
     let unit = |v: f64| (v * s).round() as i32;
     if let Some(text) = wrapped(words, unit(18.0), unit(440.0).min(w - unit(56.0)), true) {
         let (x, y, pad) = ((w - text.w) / 2, (h - text.h) / 2, unit(28.0));

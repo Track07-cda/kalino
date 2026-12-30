@@ -77,15 +77,24 @@ fn how_the_app_stands_reaches_the_page_once_it_loads() {
 }
 
 #[test]
-fn the_conversations_first_line_opens_the_window() {
+fn the_keys_reach_the_page_by_their_names_once_the_platform_has_them() {
+    let w = window();
+    w.app.happened(Happened::Loaded);
+    w.page();
+    w.app.set_keys("Right Ctrl");
+    assert_eq!(w.page()[0]["host"]["keys"], json!("Right Ctrl"));
+    w.app.set_keys("Right Ctrl");
+    assert!(w.page().is_empty(), "the same keys again: nothing new");
+}
+
+/// The island is the default: a line of the conversation opens no window.
+#[test]
+fn the_conversation_opens_no_window() {
     let w = window();
     w.app.show(&object(json!({"state": "Acting", "status": "Acting"})));
-    assert!(!w.commands().iter().any(|c| c.contains_key("show")));
     w.app.show(&object(json!({"chat": {"who": "user", "text": "open the mail"}})));
-    assert!(w.commands().contains(&window::show(Layout::Panel)));
-    w.app.hide();
     w.app.show(&object(json!({"chat": {"who": "assistant", "text": "Opened it"}})));
-    assert!(!w.commands().iter().any(|c| c.contains_key("show")), "once only: hidden stays hidden");
+    assert!(!w.commands().iter().any(|c| c.contains_key("show")));
     w.app.happened(Happened::Loaded);
     assert_eq!(w.page().len(), 4, "how the app stands, the state and both lines");
 }
@@ -94,7 +103,7 @@ fn the_conversations_first_line_opens_the_window() {
 fn the_pages_host_events_are_done_here_and_its_other_events_go_to_the_core() {
     let w = window();
     w.sent(&sample("host-layout"));
-    assert!(w.commands().contains(&window::show(Layout::Window)));
+    assert!(w.commands().contains(&window::show(Layout::Window, false)));
     w.sent(&sample("host-hide"));
     assert!(w.commands().contains(&window::hide()) && !w.app.shown());
     w.sent(r#"{"kind": "listen", "on": true}"#);
@@ -114,26 +123,74 @@ fn the_pages_host_events_are_done_here_and_its_other_events_go_to_the_core() {
 }
 
 #[test]
+fn the_settings_change_of_the_shortcut_is_the_platforms_to_do() {
+    let w = window();
+    w.sent(&sample("host-shortcut"));
+    assert!(w.commands().is_empty(), "no way to take a key given: nothing done");
+    let asked = Arc::new(Mutex::new(0));
+    let a = asked.clone();
+    w.app.changes_keys(move || *a.lock().unwrap() += 1);
+    w.sent(&sample("host-shortcut"));
+    assert_eq!(*asked.lock().unwrap(), 1, "the platform takes the next key pressed");
+    assert_eq!(w.agent.inbox.wait(0, 0.0)["events"], json!([]), "nothing for the core until it has one");
+}
+
+#[test]
+fn keys_pressed_in_the_window_go_to_the_platform_that_asks_for_them() {
+    let w = window();
+    w.sent(&sample("host-key"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    w.app.sees_keys_in_window(move |code, down| s.lock().unwrap().push((code.to_string(), down)));
+    w.sent(&sample("host-key"));
+    assert_eq!(*seen.lock().unwrap(), [("ControlRight".to_string(), true)]);
+}
+
+#[test]
 fn the_tray_menu_does_what_it_says() {
     let w = window();
     w.app.happened(Happened::Loaded);
     w.commands();
     w.app.happened(Happened::Menu(item::SETTINGS.into()));
     let told = w.commands();
-    assert!(told.contains(&window::show(Layout::Panel)));
+    assert!(told.contains(&window::show(Layout::Panel, false)));
     assert!(told.iter().any(|c| c.get("eval").and_then(Value::as_str).is_some_and(|s| s.contains(r#""view":"settings""#))));
     let menu = told.iter().rev().find_map(|c| c.get("menu")).unwrap();
     assert!(menu.as_array().unwrap().iter().any(|i| i["label"] == "Hide window"));
     w.app.happened(Happened::Menu(item::SHOW.into()));
     assert!(w.commands().contains(&window::hide()));
-    w.app.happened(Happened::Menu(item::LISTEN.into()));
-    assert!(!w.agent.ear.hears() && !w.agent.ear.always(), "heard all the time: Stop listening hears nothing at all");
-    w.app.happened(Happened::Menu(item::LISTEN.into()));
-    assert!(w.agent.ear.listening());
+    let always = w.agent.ear.always();
+    w.app.happened(Happened::Menu(item::ALWAYS.into()));
+    assert_eq!((w.agent.ear.always(), w.agent.ear.hears()), (!always, !always), "all the time: the one switch");
+    w.app.happened(Happened::Menu(item::ALWAYS.into()));
+    assert_eq!(w.agent.ear.always(), always);
     w.app.happened(Happened::Menu(item::UPDATE.into()));
-    assert_eq!(w.agent.inbox.wait(0, 0.0)["events"][0]["kind"], "update");
+    let events = w.agent.inbox.wait(0, 0.0)["events"].clone();
+    assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "update"), "{events}");
     w.app.happened(Happened::Hidden);
     assert!(!w.app.shown());
+}
+
+/// The core's providers message names a later version: the tray's item updates to it, and says so; named no more,
+/// it looks for one again.
+#[test]
+fn the_tray_names_the_later_version_the_core_names() {
+    let w = window();
+    let show = |name: &str| {
+        let shown = Request { method: "POST".into(), path: "/show".into(), query: HashMap::new(),
+                              headers: HashMap::new(), body: sample(name).into_bytes() };
+        assert!(matches!(w.agent.handle(shown), Response::Json(..)));
+    };
+    let update = |told: Vec<Json>| told.iter().rev().find_map(|c| c.get("menu")).and_then(|m| {
+        m.as_array()?.iter().find(|i| i["id"] == json!(item::UPDATE)).map(|i| i["label"].clone())
+    });
+    show("show-providers-newer");
+    assert_eq!(update(w.commands()), Some(json!("Update to 0.3.0")));
+    assert_eq!(w.agent.menu_state().newer, "0.3.0");
+    show("show-state-acting");
+    assert_eq!(w.agent.menu_state().newer, "0.3.0", "a state leaves it as it is");
+    show("show-providers");
+    assert_eq!(update(w.commands()), Some(json!("Check for updates")));
 }
 
 #[cfg(unix)]

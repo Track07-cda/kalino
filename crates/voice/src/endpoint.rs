@@ -58,6 +58,7 @@ pub struct Endpointer<J: Judge> {
     pub judge: J,
     need: usize,
     theta: f64,
+    lull: usize,
     hold: usize,
     audio: Vec<u8>,
     done_to: usize,                  // bytes already judged, a whole number of windows
@@ -68,7 +69,14 @@ pub struct Endpointer<J: Judge> {
 
 impl<J: Judge> Endpointer<J> {
     pub fn new(judge: J, need: usize, theta: f64, hold: usize) -> Self {
-        Endpointer { judge, need, theta, hold, audio: Vec::new(), done_to: 0, run: 0, armed: false, log: Vec::new() }
+        Endpointer { judge, need, theta, hold, lull: LULL, audio: Vec::new(), done_to: 0, run: 0, armed: false,
+                     log: Vec::new() }
+    }
+
+    /// The same, a lull `n` quiet windows long.
+    pub fn lulling(mut self, n: usize) -> Self {
+        self.lull = n;
+        self
     }
 
     /// Whether speech has been heard.
@@ -76,9 +84,9 @@ impl<J: Judge> Endpointer<J> {
         self.armed
     }
 
-    /// Whether the last windows were quiet, LULL of them or more, after speech.
+    /// Whether the last windows were quiet, a lull of them or more (LULL, or as lulling set), after speech.
     pub fn lull(&self) -> bool {
-        self.run >= LULL
+        self.run >= self.lull
     }
 
     /// All the audio it was fed.

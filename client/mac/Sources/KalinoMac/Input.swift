@@ -22,6 +22,8 @@ final class Input {
     private var left = CGPoint.zero                      // where the last action left the pointer
     private var held = false                             // the left button, down by press()
     private var clickedAt = -Double.infinity             // the last click's moment (systemUptime)
+    /// The user's presses so far (Hand.pressed, set as the agent starts): typing stops between keys once they change.
+    var pressed: () -> [Int] = { [] }
 
     init() {
         source?.localEventsSuppressionInterval = 0       // the user's own mouse is never held back after ours
@@ -226,7 +228,8 @@ final class Input {
 
     /// Text typed at the focus. Plain ASCII under an input source that types it goes as typed characters (a line
     /// break as the return key), a moment after a click and after its first key (settle); anything else is pasted, so
-    /// an input method (Pinyin, say) cannot catch the keys.
+    /// an input method (Pinyin, say) cannot catch the keys. The user pressing Esc, a key or a button meanwhile (taking
+    /// over) stops it before the next key: a long text took seconds, typed on into what the user was doing.
     func type(_ text: String) throws {
         guard text.allSatisfy(\.isASCII), Layout.typesASCII() else {
             try paste(text)
@@ -236,21 +239,36 @@ final class Input {
         if sinceClick < Input.settle.afterClick {
             Thread.sleep(forTimeInterval: Input.settle.afterClick - sinceClick)
         }
+        let before = pressed()
+        var typed = 0
+        let heed: () throws -> Void = { [self] in
+            if pressed() != before {
+                throw AgentError.unable("the user pressed Esc, a key or a button: typing stopped after \(typed) of "
+                                        + "\(text.count) characters")
+            }
+        }
         var first = true
         for part in Keys.typing(text) {
+            try heed()
             switch part {
             case .key(let name):
                 try key(name, down: true)
                 try key(name, down: false)
+                typed += 1
             case .text(let s):
                 for stroke in Keys.strokes(s, layout: Layout.typed) {
+                    try heed()
                     switch stroke {
                     case .key(let code, let shift):
                         key(code, down: true, flags: shift ? .maskShift : [])
                         key(code, down: false, flags: shift ? .maskShift : [])
+                        typed += 1
                         Thread.sleep(forTimeInterval: first ? Input.settle.afterFirstKey : Input.keyGap)
                     case .text(let rest):
-                        characters(rest)
+                        try characters(rest) {
+                            typed += $0
+                            try heed()
+                        }
                     }
                     first = false
                 }
@@ -259,8 +277,9 @@ final class Input {
         }
     }
 
-    /// Characters the keyboard has no key for, as typed characters (an event carries at most about 20).
-    private func characters(_ text: String) {
+    /// Characters the keyboard has no key for, as typed characters (an event carries at most about 20); `went` is
+    /// told how many each event carried, and may stop the rest.
+    private func characters(_ text: String, went: (Int) throws -> Void) throws {
         for piece in Keys.pieces(text) {
             let units = Array(piece.utf16)
             for down in [true, false] {
@@ -270,41 +289,62 @@ final class Input {
                 }
                 post(e)
             }
+            try went(piece.count)
         }
     }
 
     /// What clipboard managers know a copy by that only passes through, and keep out of their history (nspasteboard.org).
     private static let passing = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 
-    /// The text through the clipboard and cmd+v; what the clipboard held comes back half a second later, unless
-    /// something else was copied meanwhile.
+    /// The user's clipboard while pasted text is in it: what it held before the first paste of a run of them, the
+    /// clipboard's change count after the last one's text went in, and which paste that was. On the main thread.
+    private var lent: (saved: [NSPasteboardItem], left: Int, paste: Int)?
+    private var pastes = 0
+
+    /// The text through the clipboard and cmd+v; what the clipboard held comes back half a second after the last
+    /// paste of a run, unless something else was copied meanwhile. A paste soon after another (an input method's words
+    /// in two) finds the text of the one before in the clipboard: what the user had is kept from the first, where the
+    /// second would have kept Kalino's text and put it back for good.
     func paste(_ text: String) throws {
-        let (saved, mine) = onMain { () -> ([NSPasteboardItem], Int) in
+        let this = onMain { () -> Int in
             let pb = NSPasteboard.general
-            let saved = (pb.pasteboardItems ?? []).map { item -> NSPasteboardItem in
-                let copy = NSPasteboardItem()
-                for t in item.types {
-                    if let d = item.data(forType: t) {
-                        copy.setData(d, forType: t)
-                    }
-                }
-                return copy
-            }
+            let saved = lent.flatMap { $0.left == pb.changeCount ? $0.saved : nil } ?? Input.copied(pb)
             pb.clearContents()
             pb.setString(text, forType: .string)
             pb.setData(Data(), forType: Input.passing)
-            return (saved, pb.changeCount)
+            pastes += 1
+            lent = (saved, pb.changeCount, pastes)
+            return pastes
+        }
+        defer {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
+                guard let l = lent, l.paste == this else {
+                    return                                   // a later paste puts it back
+                }
+                lent = nil
+                let pb = NSPasteboard.general
+                guard pb.changeCount == l.left else {
+                    return                                   // something else was copied meanwhile: it stays
+                }
+                pb.clearContents()
+                if !l.saved.isEmpty {
+                    pb.writeObjects(l.saved)
+                }
+            }
         }
         try combo("cmd+v")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            let pb = NSPasteboard.general
-            guard pb.changeCount == mine else {
-                return
+    }
+
+    /// What the clipboard holds, copied out of it.
+    private static func copied(_ pb: NSPasteboard) -> [NSPasteboardItem] {
+        (pb.pasteboardItems ?? []).map { item -> NSPasteboardItem in
+            let copy = NSPasteboardItem()
+            for t in item.types {
+                if let d = item.data(forType: t) {
+                    copy.setData(d, forType: t)
+                }
             }
-            pb.clearContents()
-            if !saved.isEmpty {
-                pb.writeObjects(saved)
-            }
+            return copy
         }
     }
 }

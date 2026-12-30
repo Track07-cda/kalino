@@ -85,15 +85,27 @@ mod unix {
         cbreak.c_cc[libc::VTIME] = 0;
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &cbreak) };
         Some(Box::new(move || {
-            unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, &was) };
+            // at once: TCSADRAIN waits for what was written to be read off, and on a Mac waits for good once nothing
+            // reads the terminal's other end (a terminal gone, a test's)
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &was) };
         }))
     }
 
     /// Nothing within the wait, or a signal while waiting (EINTR: the window resized), is 0 bytes: looked at again.
+    /// Waited for with select: a Mac's poll does not wait on a terminal, and the read after it then waits for good.
     pub fn read(fd: i32, wait_ms: i32, buf: &mut [u8]) -> Option<usize> {
-        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one descriptor watched for a while
-        if unsafe { libc::poll(&mut poll, 1, wait_ms) } <= 0 {
+        if !(0..libc::FD_SETSIZE as i32).contains(&fd) {
+            return read_now(fd, buf);
+        }
+        // SAFETY: one descriptor below FD_SETSIZE watched for a while, its set and time this function's own
+        let ready = unsafe {
+            let mut set: libc::fd_set = std::mem::zeroed();
+            libc::FD_ZERO(&mut set);
+            libc::FD_SET(fd, &mut set);
+            let mut wait = libc::timeval { tv_sec: (wait_ms / 1000) as _, tv_usec: ((wait_ms % 1000) * 1000) as _ };
+            libc::select(fd + 1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut wait)
+        };
+        if ready <= 0 {
             return Some(0);
         }
         read_now(fd, buf)

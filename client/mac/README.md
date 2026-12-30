@@ -8,6 +8,7 @@ To work on it:
 ```bash
 cd client/mac
 swift build -c release      # .build/release/kalino-agent
+swift build -c release --arch x86_64    # an Intel Mac's, on either Mac: .build/x86_64-apple-macosx/release
 ```
 
 The first `kalino` asks for Screen Recording, Accessibility, Input Monitoring and Microphone.

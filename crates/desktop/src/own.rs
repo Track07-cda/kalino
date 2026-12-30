@@ -17,6 +17,7 @@ use kalino_base::{lang, places};
 use kalino_voice::install;
 use kalino_wire::parent::{self, PARENT};
 use kalino_wire::route;
+use kalino_wire::session;
 #[cfg(not(unix))]
 use kalino_wire::signal;
 use kalino_wire::wire::{base64, Json};
@@ -38,6 +39,9 @@ pub const MAC_SINCE: u32 = 15;
 pub const TYPED_ONLY: (&str, &str) = ("KALINO_NO_MIC", "1");
 /// How long the agent may take to answer /health once started.
 pub const UP_WITHIN: Duration = Duration::from_secs(30);
+/// The same on GNOME's Wayland session: the agent asks GNOME to share the screen as it starts, and GNOME asks the user
+/// the first time, who has session::ASKED_WITHIN to answer.
+pub const UP_WITHIN_ON_WAYLAND: Duration = Duration::from_secs(session::ASKED_WITHIN.as_secs() + 10);
 /// Times it is started, each on another free port, when it ends before it answers.
 pub const STARTS: u32 = 3;
 /// How long a question to the agent being started may take.
@@ -47,12 +51,12 @@ const LOG_TAIL: usize = 1500;
 
 // What the user is told, in English: each is put into the user's language where it is said (lang::tr).
 pub const TOO_OLD: &str = "Kalino needs macOS {since} or later; this Mac has {version}";
-pub const WAYLAND: &str = "This is a Wayland session, and Kalino works only in an X11 one for now. Log out, and on the \
-                           login screen pick a session with Xorg or X11 in its name. The newest GNOME has none to pick.";
+pub const PREVIEW: &str = "GNOME on Wayland is a preview in this version. GNOME asks once to share the screen: switch \
+                           on Allow Remote Interaction, then press Share.";
 pub const NO_DISPLAY: &str = "No graphical desktop (no DISPLAY): run this in a terminal opened in the desktop session";
-pub const NOT_DRIVEN: &str = "Kalino drives a Mac, Windows or a Linux (X11) desktop; this is {platform}";
-pub const NO_AGENT: &str = "This install has no {program}: install kalino again, or build it from {source} (its \
-                            README.md says how)";
+pub const NOT_DRIVEN: &str = "Kalino supports Mac, Windows and Linux (X11) desktops; this system is {platform}";
+pub const NO_AGENT: &str = "This installation has no {program}: reinstall kalino, or build it from {source} (see its \
+                            README.md)";
 /// The places it was looked for in, each on a line of its own after this one.
 pub const LOOKED_IN: &str = "Looked for it in:";
 pub const DID_NOT_START: &str = "Kalino's agent did not start:";
@@ -100,14 +104,39 @@ fn a_mac_new_enough(env: &Env) -> Vec<String> {
     vec![lang::tr(TOO_OLD, &[("since", &since), ("version", if version.is_empty() { "?" } else { version })])]
 }
 
-fn an_x11_session(env: &Env) -> Vec<String> {
+/// A session the Linux agent drives: X11 with a display, or GNOME on Wayland (the agent's portal session there).
+fn a_desktop_session(env: &Env) -> Vec<String> {
     if env.var("XDG_SESSION_TYPE") == "wayland" {
-        return vec![lang::tr(WAYLAND, &[])];
+        return session::not_gnome(env.var("XDG_SESSION_TYPE"), env.var("XDG_CURRENT_DESKTOP"))
+            .map(|d| lang::tr(session::WAYLAND, &[("desktop", d)])).into_iter().collect();
     }
     if env.var("DISPLAY").is_empty() {
         return vec![lang::tr(NO_DISPLAY, &[])];
     }
     vec![]
+}
+
+/// Whether this is GNOME's Wayland session (session::gnome_on_wayland).
+fn gnome_on_wayland(env: &Env) -> bool {
+    session::gnome_on_wayland(env.var("XDG_SESSION_TYPE"), env.var("XDG_CURRENT_DESKTOP"))
+}
+
+/// Whether the agent started here asks GNOME to share the screen as it starts (GNOME's Wayland session): GNOME asks
+/// the user the first time, who may take a while to answer, and one who says no is not asked again at once.
+fn asks_to_share() -> bool {
+    let env = Env::current();
+    env.os == "linux" && gnome_on_wayland(&env)
+}
+
+/// How long the agent being started may take to answer /health here.
+fn up_within() -> Duration {
+    if asks_to_share() { UP_WITHIN_ON_WAYLAND } else { UP_WITHIN }
+}
+
+/// What the user is told before the agent starts, where there is something to tell: on GNOME's Wayland session, that
+/// it is a preview and what GNOME asks the first time.
+pub fn notice(env: &Env) -> Option<String> {
+    (env.os == "linux" && gnome_on_wayland(env)).then(|| lang::tr(PREVIEW, &[]))
 }
 
 fn nothing_needed(_: &Env) -> Vec<String> {
@@ -264,7 +293,7 @@ fn row(platform: &'static str, program: &'static str, library: &'static str, spo
     let (folder, checkout) = spots();
     let agents = agent_paths(spots_, &folder, checkout.as_deref(), install::uv_tool().as_deref(), &places::kalino());
     System { platform, program, library, agents, source, needs, apart: Apart::Session, ends_children: false, menu: "",
-             pick: "", hush: "", wake: "", allow: "", recorder: "No microphone found: type what to do for now.",
+             pick: "", hush: "", wake: "", allow: "", recorder: "No microphone found. Type your request instead.",
              quarantine: "", browser: &[], listen_key: Some(kalino_wire::wire::RIGHT_CTRL) }
 }
 
@@ -295,7 +324,7 @@ pub fn systems() -> &'static [(&'static str, System)] {
         ("windows", System {
             // its own group, which the console's Ctrl-C does not reach, and no window (CREATE_NEW_PROCESS_GROUP and
             // CREATE_NO_WINDOW)
-            apart: Apart::Group(0x0000_0200 | 0x0800_0000),
+            apart: Apart::Group(0x0000_0200 | parent::NO_WINDOW),
             menu: "the tray",
             // Windows 11 keeps a new icon behind the ^ until the user takes it out
             pick: "right-click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there), \
@@ -306,8 +335,8 @@ pub fn systems() -> &'static [(&'static str, System)] {
                    speak; click it again to stop listening.",
             // without a shell between, which would take the & of a page's address for its own
             browser: &["rundll32", "url.dll,FileProtocolHandler"],
-            quarantine: "An antivirus may have taken it out (quarantined it): Windows Security shows it under Protection \
-                         history, where it can be allowed",
+            quarantine: "It may have been quarantined by antivirus software: check Protection history in Windows \
+                         Security, where it can be allowed",
             ..row("Windows", "{}.exe", "{}.dll",
                   &[Spot::Beside("kalino-agent.exe"), Spot::Shared("kalino-agent.exe"),
                     Spot::Checkout("crates/target/x86_64-pc-windows-gnu/agent/kalino-agent.exe"),
@@ -318,14 +347,13 @@ pub fn systems() -> &'static [(&'static str, System)] {
         ("linux", System {
             ends_children: true,
             pick: "run kalino login in another terminal",
-            recorder: "Nothing here can record the microphone: install pulseaudio-utils (it has parec), then run \
-                       kalino again.",
+            recorder: "No audio recorder found: install pulseaudio-utils (it provides parec), then run kalino again.",
             browser: &["xdg-open"],
             listen_key: None,
             ..row("Linux", "{}", "lib{}.so",
                   &[Spot::Beside("kalino-agent"), Spot::Shared("kalino-agent"),
                     Spot::Checkout("crates/target/agent/kalino-agent")],
-                  "client/linux/", an_x11_session)
+                  "client/linux/", a_desktop_session)
         }),
     ]);
     &SYSTEMS
@@ -353,6 +381,11 @@ pub fn system_of(platform: &str) -> &'static System {
 /// Why the agent cannot run on this desktop, in words for the user; empty when it can.
 pub fn problems() -> Vec<String> {
     here().problems(&Env::current())
+}
+
+/// What the user is told on this machine before the agent starts (notice).
+pub fn notice_here() -> Option<String> {
+    notice(&Env::current())
 }
 
 /// The page opened in the user's browser on this machine, when it has a way to; nothing is said when it has not, nor
@@ -698,10 +731,11 @@ impl Agent {
         self.link()?.once(method, path, Some(what), ASK_WITHIN).map(|_| ())
     }
 
-    /// Starts the agent and waits until it answers /health, at most UP_WITHIN: when it ends before it answers, it is
+    /// Starts the agent and waits until it answers /health, at most up_within(): when it ends before it answers, it is
     /// started again on another free port (another process may have taken the one picked before the agent listened on
-    /// it), unless its port was asked for, or it was stopped meanwhile. The error says why, in the user's words. One
-    /// running already is waited for alone (reached), and why it did not answer is said as the link says it.
+    /// it), unless its port was asked for, it asks to share the screen (asks_to_share), or it was stopped meanwhile.
+    /// The error says why, in the user's words. One running already is waited for alone (reached), and why it did not
+    /// answer is said as the link says it.
     pub fn start(&self) -> Result<(), String> {
         if self.app() {
             return self.reached();
@@ -709,10 +743,10 @@ impl Agent {
         token(&self.token_file).map_err(|e| format!("{}\n{e}", lang::tr(DID_NOT_START, &[])))?;
         {
             let mut up = self.up.lock().unwrap();
-            up.starts = if self.asked { 1 } else { STARTS };
+            up.starts = if self.asked || asks_to_share() { 1 } else { STARTS };
             self.begin(&mut up)?;
         }
-        let deadline = Instant::now() + UP_WITHIN;
+        let deadline = Instant::now() + up_within();
         loop {
             match self.ask(route::HEALTH) {
                 Ok(health) => {
@@ -737,11 +771,11 @@ impl Agent {
         }
     }
 
-    /// One running already (at), until it answers /health, at most UP_WITHIN, or it is stopped meanwhile: its health
+    /// One running already (at), until it answers /health, at most up_within(), or it is stopped meanwhile: its health
     /// kept. One that does not take its token says so at once, the token's file named (asking it again changes
     /// nothing).
     fn reached(&self) -> Result<(), String> {
-        let deadline = Instant::now() + UP_WITHIN;
+        let deadline = Instant::now() + up_within();
         loop {
             match self.ask(route::HEALTH) {
                 Ok(health) => {

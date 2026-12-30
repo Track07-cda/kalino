@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import Carbon.HIToolbox
+import KalinoCore
 
 /// A letter with modifiers, held down together.
 struct Shortcut {
@@ -21,6 +22,13 @@ struct Shortcut {
         Shortcut.modifiers.filter { flags.contains($0.0) }.map(\.3).joined() + letter.uppercased()
     }
 
+    /// Its modifiers and key as KalinoCore compares them with other shortcuts.
+    var clash: Clash {
+        let kinds: [(NSEvent.ModifierFlags, Modifier)] = [(.control, .control), (.option, .option), (.shift, .shift),
+                                                          (.command, .command)]
+        return Clash(mods: Set(kinds.filter { flags.contains($0.0) }.map(\.1)), code: code)
+    }
+
     /// The modifiers as Carbon counts them.
     var carbon: UInt32 {
         UInt32(Shortcut.modifiers.filter { flags.contains($0.0) }.reduce(0) { $0 | $1.2 })
@@ -37,6 +45,7 @@ struct Shortcut {
 final class HotKey {
     private static var actions: [UInt32: () -> Void] = [:]
     private static var handler: EventHandlerRef?
+    private static var issued: UInt32 = 0          // ids given so far
     private static let signature: OSType = 0x4F53_4B59  // "OSKY"
     private var ref: EventHotKeyRef?
     private let id: UInt32
@@ -44,7 +53,8 @@ final class HotKey {
     /// nil when another app holds the same keys.
     init?(_ shortcut: Shortcut, action: @escaping () -> Void) {
         HotKey.listen()
-        id = UInt32(HotKey.actions.count + 1)
+        HotKey.issued += 1
+        id = HotKey.issued
         let made = RegisterEventHotKey(UInt32(shortcut.code), shortcut.carbon,
                                        EventHotKeyID(signature: HotKey.signature, id: id),
                                        GetApplicationEventTarget(), 0, &ref)

@@ -3,7 +3,8 @@
 //!
 //! ```text
 //!     POST /run      {"action": {...}, "settle": true}  -> {"ok": true, "waited": s, "changed": bool, "grabs": n}
-//!                    ("show": {...} puts the overlay up as the action starts, as POST /show does; "scrolled": n
+//!                    (with "shown": true, only until the action has shown: rest::Rest::shown;
+//!                    "show": {...} puts the overlay up as the action starts, as POST /show does; "scrolled": n
 //!                    in the answer where a scroll went n notches, less far than asked: action::MOST_NOTCHES)
 //!                    {"watch": 2.0}                     a wait that ends as soon as the screen changes and rests
 //!                    {"action": {...}, "look": true}     answers once the action has taken effect, with "look": the
@@ -14,8 +15,10 @@
 //!     GET  /settled                                     -> {"moved": bool, ...} once the screen has come to rest
 //!                                                          after the last look
 //!     GET  /observe[?format=jpeg][&width=N][&elements=1] -> {"image", "format", "screen": [w, h], "scale",
-//!                                                          "focused", "frontmost", "windows", "clock", "tz"}
-//!                                                       (with "elements" and "elements_partial" as /elements has them)
+//!                                                          "focused", "frontmost", "windows", "clock", "tz",
+//!                                                          "display", "displays", "front_display"}
+//!                                                       (with "elements" and "elements_partial" as /elements has
+//!                                                       them): the display in use, its size and scale (display.rs)
 //!     GET  /elements                                    -> {"elements": [...], "focused", "frontmost"
 //!                                                          [, "elements_partial": true]}: the front window's controls,
 //!                                                          each with a ref held across readings (controls::Refs),
@@ -37,10 +40,16 @@
 //!                                                       (controls::covers), from (-1, -1) too (controls::NO_POINT)
 //!     GET  /focus, /user?after=N, /esc?after=N, /health, /listen, /state; POST /listen, /show
 //! ```
+//!
+//! Every point and box of the API is on one display, in its logical units from its top left, as its picture has them:
+//! the display a request names ("display": its id, display::DISPLAY), else the one of the last reading. The agent maps
+//! them to the desktop's and back here, for every desktop alike. Each reading shows the display in use (choose).
 
 use crate::action::{Action, SCROLLED};
-use crate::controls::{budget_of, BUDGET, ELEMENTS_PARTIAL};
+use crate::bridge;
+use crate::controls::{budget_of, covers, BUDGET, ELEMENTS_PARTIAL};
 use crate::desktop::Desktop;
+use crate::display::{self, Display, DISPLAY, DISPLAYS, FOLLOW, FRONT_DISPLAY, ISLAND, SWITCH};
 use crate::duplex;
 use crate::frame::{changed_tiles, rgb_sum, strip, tile_grid, written, Frame, Region};
 use crate::hand::{obj, Ear, Hand, MenuState};
@@ -53,7 +62,7 @@ use crate::push::Viewer;
 use crate::rest::{self, Eyes, Rest};
 use crate::route;
 use crate::sign_in::SignInCatch;
-use crate::wire::{self, bad, base64, millis, monotonic, Error, Json, PICTURES, SQUARES, STALE};
+use crate::wire::{self, bad, base64, millis, monotonic, unable, Error, Json, PICTURES, SQUARES, STALE};
 use serde_json::{json, Value};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -146,9 +155,83 @@ pub struct Agent {
     /// Called when what the tray icon shows may have changed (menu_state()), on the changer's thread.
     pub on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     shown: Mutex<(String, String, i64)>,  // the core's last status line (/show), its state id, the open /mic streams
+    newer: Mutex<String>,                 // the later version the core's update names (/show's providers)
     eyes: Arc<Eyes>,                      // how the waits after an action see the screen
     work: Mutex<Work>,                    // one action or reading at a time, in the order they come
     state: Mutex<State>,
+    /// the display of the last reading: what the waits watch, and what a request's points are on when it names none
+    in_use: Mutex<Option<Display>>,
+    /// the display the waits watch: the last reading's, or that of the action they follow
+    watched: Arc<Mutex<Option<Display>>>,
+    /// the display the host chose (switch_display), by its id: "" for the front window's
+    chosen: Mutex<String>,
+}
+
+/// The displays as a reading finds them: all of them (ordered), the one it shows, and the front window's box.
+struct Choice {
+    list: Vec<Display>,
+    shown: Display,
+    front: Option<[f64; 4]>,
+}
+
+/// The main display of a desktop, or its first.
+fn main_display(desktop: &dyn Desktop) -> Result<Display, Error> {
+    let list = display::ordered(desktop.displays());
+    list.iter().find(|d| d.main).or(list.first()).cloned().ok_or_else(|| Error::Unable("no display to show".into()))
+}
+
+/// An action's points (its own x and y, and each step's) moved from the display onto the desktop.
+fn on_desktop(a: &Action, d: &Display) -> Action {
+    let point = |args: &mut Json| {
+        if let (Some(x), Some(y)) = (wire::number(args.get("x")), wire::number(args.get("y"))) {
+            let (u, v) = d.on_desktop(x, y);
+            args.insert("x".into(), json!(u));
+            args.insert("y".into(), json!(v));
+        }
+    };
+    let mut out = a.clone();
+    point(&mut out.args);
+    if let Some(Value::Array(steps)) = out.args.get_mut("steps") {
+        for step in steps {
+            if let Some(Value::Object(args)) = step.get_mut("args") {
+                point(args);
+            }
+        }
+    }
+    out
+}
+
+/// The overlay's ring and box moved from the display onto the desktop.
+fn shown_on_desktop(what: &Json, d: &Display) -> Json {
+    let mut out = what.clone();
+    if let Some(Value::Array(ring)) = out.get_mut("ring") {
+        if let (Some(x), Some(y)) = (ring.first().and_then(Value::as_f64), ring.get(1).and_then(Value::as_f64)) {
+            let (u, v) = d.on_desktop(x, y);
+            *ring = vec![json!(u), json!(v)];
+        }
+    }
+    if let Some(Value::Array(b)) = out.get_mut("box") {
+        let n: Vec<f64> = b.iter().filter_map(Value::as_f64).collect();
+        if n.len() == 4 {
+            let (u, v) = d.on_desktop(n[0], n[1]);
+            *b = vec![json!(u), json!(v), json!(n[2] * d.unit), json!(n[3] * d.unit)];
+        }
+    }
+    out
+}
+
+/// The frames of a list of controls, or of what is near a point, as the display has them.
+fn frames_on_display(list: &mut [Value], d: &Display) {
+    for item in list {
+        if let Some(Value::Object(f)) = item.get_mut("frame") {
+            d.box_on_display(f);
+        }
+    }
+}
+
+/// Whether an action does nothing but switch the display shown or move Kalino's own island: no screen to wait for.
+fn switching(a: Option<&Action>) -> bool {
+    a.is_some_and(|a| a.steps().iter().all(|s| s.kind == SWITCH || s.kind == ISLAND))
 }
 
 fn not_found() -> Response {
@@ -159,9 +242,18 @@ impl Agent {
     pub fn new(desktop: Arc<dyn Desktop>) -> Arc<Agent> {
         let start = (wire::epoch() * 1e6) as i64 ^ (std::process::id() as i64) << 20;
         let (screen, redraws) = (desktop.clone(), desktop.redraws());
+        let watched: Arc<Mutex<Option<Display>>> = Arc::new(Mutex::new(None));
+        let on_screen = watched.clone();
+        let grab = move || {
+            let on = on_screen.lock().unwrap().clone();
+            screen.grab(&match on {
+                Some(d) => d,
+                None => main_display(screen.as_ref())?,
+            })
+        };
         let a = Arc::new(Agent {
             desktop,
-            eyes: Arc::new(Eyes::new(Arc::new(move || screen.grab()), redraws)),
+            eyes: Arc::new(Eyes::new(Arc::new(grab), redraws)),
             hand: Hand::new(),
             ear: Ear::new(true, Box::new(monotonic)),
             loudness: Loudness::default(),
@@ -169,8 +261,12 @@ impl Agent {
             catcher: SignInCatch::new(),
             on_change: Mutex::new(None),
             shown: Mutex::new((String::new(), String::new(), 0)),
+            newer: Mutex::new(String::new()),
             work: Mutex::new(Work { sent: None, next_picture: start.rem_euclid(1 << 30) + 1 }),
             state: Mutex::new(State::default()),
+            in_use: Mutex::new(None),
+            watched,
+            chosen: Mutex::new(String::new()),
         });
         let weak = Arc::downgrade(&a);
         *a.ear.changed.lock().unwrap() = Some(Box::new(move || {
@@ -191,12 +287,21 @@ impl Agent {
     /// What the tray icon shows (GET /state answers it too).
     pub fn menu_state(&self) -> MenuState {
         let (line, state, streams) = self.shown.lock().unwrap().clone();
-        MenuState::new(self.ear.listening(), self.ear.always(), streams > 0, &line, &state)
+        let mut s = MenuState::new(self.ear.listening(), self.ear.always(), streams > 0, &line, &state);
+        s.newer = self.newer.lock().unwrap().clone();
+        s
     }
 
     /// The core's status line from an overlay message, when it carries one (a subtitle or a conversation line does
-    /// not).
+    /// not); the later version its update names from a providers message.
     fn remember(&self, what: &Json) {
+        if let Some(version) = bridge::newer(what) {
+            let other = std::mem::replace(&mut *self.newer.lock().unwrap(), version.clone()) != version;
+            if other {
+                self.changed();
+            }
+            return;
+        }
         if !(what.contains_key("status") || what.contains_key("label") || what.is_empty()) {
             return;
         }
@@ -213,6 +318,64 @@ impl Agent {
     fn streaming(&self, d: i64) {
         self.shown.lock().unwrap().2 += d;
         self.changed();
+    }
+
+    /// The displays now, and the one to show: the host's choice while it is connected, else the display of the front
+    /// window, of the pointer, or the main one (display::choose); remembered as the display of the last reading. With
+    /// one display, that one, the front window not looked for.
+    fn choose(&self) -> Result<Choice, Error> {
+        let list = display::ordered(self.desktop.displays());
+        let front = if list.len() > 1 { self.desktop.front() } else { None };
+        let chosen = self.chosen.lock().unwrap().clone();
+        let shown = display::choose(&list, &chosen, front, self.desktop.pointer()).cloned()
+            .ok_or_else(|| Error::Unable("no display to show".into()))?;
+        *self.in_use.lock().unwrap() = Some(shown.clone());
+        Ok(Choice { list, shown, front })
+    }
+
+    /// The display a request's points are on: the one it names by its id, as it is now; else the one of the last
+    /// reading (the one to show, before any).
+    fn display_named(&self, id: &str) -> Result<Display, Error> {
+        if !id.is_empty() {
+            return self.desktop.displays().into_iter().find(|d| d.id == id)
+                .ok_or_else(|| Error::Unable(format!("display {id} is not connected now")));
+        }
+        let last = self.in_use.lock().unwrap().clone();
+        match last {
+            // as it is now: its place or size may have changed; gone, the points read on it go nowhere
+            Some(d) => self.desktop.displays().into_iter().find(|now| now.id == d.id)
+                .ok_or_else(|| Error::Unable("the display of the last look is not connected now; observe again".into())),
+            None => Ok(self.choose()?.shown),
+        }
+    }
+
+    /// What to show and the display it goes on: the one its points are on (display_named); that one gone, the one to
+    /// show now, with no point of the display gone drawn on it (its ring or box), so words and states still show.
+    fn shown_on(&self, what: Json) -> Result<(Json, Display), Error> {
+        match self.display_named(what.get(DISPLAY).and_then(Value::as_str).unwrap_or("")) {
+            Ok(on) => Ok((what, on)),
+            Err(Error::Unable(_)) => {
+                let mut what = what;
+                what.remove("ring");
+                what.remove("box");
+                Ok((what, self.choose()?.shown))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The display shown from the next reading on: the one numbered `n` (from 1, as a reading lists them), or with
+    /// display::FOLLOW the front window's.
+    fn switch(&self, step: &Action) -> Result<(), Error> {
+        let n = step.int(DISPLAY).unwrap_or(-1);
+        let list = display::ordered(self.desktop.displays());
+        let id = match n {
+            FOLLOW => String::new(),
+            n if n >= 1 && n as usize <= list.len() => list[n as usize - 1].id.clone(),
+            n => return unable(format!("there is no display {n}: the computer has {} (from 1)", list.len())),
+        };
+        *self.chosen.lock().unwrap() = id;
+        Ok(())
     }
 
     pub fn handle(self: &Arc<Self>, req: Request) -> Response {
@@ -247,8 +410,11 @@ impl Agent {
             route::ELEMENTS if !self.desktop.reads_elements() => not_found(),
             route::ELEMENTS => {
                 let _work = self.work.lock().unwrap();
+                let on = self.display_named("")?;
                 let mut out = Json::new();
-                put_list(&mut out, self.desktop.elements());
+                let (mut list, cut) = self.desktop.elements();
+                frames_on_display(&mut list, &on);
+                put_list(&mut out, (list, cut));
                 let (window, app) = self.desktop.focus();
                 out.insert("focused".into(), json!(window));
                 out.insert("frontmost".into(), json!(app));
@@ -259,15 +425,27 @@ impl Agent {
                 let number = |k, least| req.q(k).and_then(|s| s.parse::<i32>().ok()).filter(|n| *n >= least)
                     .ok_or_else(|| Error::Bad("expected whole numbers x and y, and a nonnegative reach".into()));
                 let (x, y, reach) = (number("x", i32::MIN)?, number("y", i32::MIN)?, number("reach", 0)?);
-                match self.desktop.near(x, y, reach, budget_of(req.q(BUDGET))) {
-                    Some(v) => Response::ok(v),
+                let on = self.display_named(req.q(DISPLAY).unwrap_or(""))?;
+                let (w, h) = on.size();
+                let whole = covers(x.into(), y.into(), reach.into(), w, h);
+                let (u, v) = on.on_desktop(x.into(), y.into());
+                let far = (f64::from(reach) * on.unit).round() as i32;
+                match self.desktop.near(u.round() as i32, v.round() as i32, far, budget_of(req.q(BUDGET)), whole) {
+                    Some(mut found) => {
+                        if let Some(Value::Array(list)) = found.get_mut("near") {
+                            frames_on_display(list, &on);
+                        }
+                        Response::ok(found)
+                    }
                     None => not_found(),
                 }
             }
             route::ELEMENT => {
                 let coord = |k| req.q(k).and_then(|s| s.parse::<i32>().ok())
                     .ok_or_else(|| Error::Bad("expected x and y".into()));
-                match self.desktop.element_at(coord("x")?, coord("y")?) {
+                let (x, y) = (coord("x")?, coord("y")?);
+                let (u, v) = self.display_named(req.q(DISPLAY).unwrap_or(""))?.on_desktop(x.into(), y.into());
+                match self.desktop.element_at(u.round() as i32, v.round() as i32) {
                     Some(v) => Response::ok(v),
                     None => not_found(),
                 }
@@ -286,7 +464,9 @@ impl Agent {
             route::HEALTH => {
                 let mut h = obj(json!({"ok": true, "version": VERSION, "redraws": self.desktop.redraws().is_some(),
                                         "mic": self.desktop.has_microphone(), "played": self.desktop.has_playing(),
-                                        "routes": self.routes()}));
+                                        "routes": self.routes(),
+                                        DISPLAYS: display::ordered(self.desktop.displays()).iter().map(Display::json)
+                                            .collect::<Vec<_>>()}));
                 h.extend(self.desktop.health());
                 Response::ok(Value::Object(h))
             }
@@ -343,7 +523,8 @@ impl Agent {
                     self.loudness.heed(wire::flag(Some(voice)));
                 } else {
                     self.remember(&what);
-                    self.desktop.show(&what);
+                    let (what, on) = self.shown_on(what)?;
+                    self.desktop.show(&shown_on_desktop(&what, &on), &on);
                 }
                 Response::ok(json!({"ok": true}))
             }
@@ -391,24 +572,28 @@ impl Agent {
         self.desktop.redraws().map_or(0, |r| r.now().0)
     }
 
-    /// The box of the screen busy on its own (a video playing), just before an action.
-    fn busy(&self) -> Result<Option<Region>, Error> {
-        self.eyes.set_quiet(self.desktop.quiet());
+    /// The box of a display busy on its own (a video playing), just before an action.
+    fn busy(&self, on: &Display) -> Result<Option<Region>, Error> {
+        self.eyes.set_quiet(self.desktop.quiet(on));
         self.eyes.busy()
     }
 
-    /// The screen for the host: the picture, the screen's size, the windows, the focus and the clock. Called
-    /// holding `work`.
-    fn reading(&self, work: &mut Work, shot: Option<(Arc<Frame>, usize)>, ask: PictureAsk, elements: bool)
+    /// The screen for the host: the picture of the display in use, its size, the windows, the focus and the clock, and
+    /// the displays. `shot`: a picture already taken, of the display it names, which is shown when that is still the
+    /// one in use. Called holding `work`.
+    fn reading(&self, work: &mut Work, shot: Option<(Arc<Frame>, usize, Display)>, ask: PictureAsk, elements: bool)
         -> Result<Answer, Error> {
         let t0 = monotonic();
-        let (frame, shows) = match shot {
-            Some(s) => s,
-            None => {
+        let choice = self.choose()?;
+        let (frame, shows, on) = match shot {
+            Some((f, n, d)) if d.id == choice.shown.id => (f, n, d),
+            _ => {
                 let count = self.redraw_count();
-                (Arc::new(self.desktop.grab()?), count)
+                (Arc::new(self.desktop.grab(&choice.shown)?), count, choice.shown.clone())
             }
         };
+        *self.in_use.lock().unwrap() = Some(on.clone());
+        *self.watched.lock().unwrap() = Some(on.clone());
         // the list read while the picture is made: the answer waits for the longer of the two
         let listing = elements.then(|| {
             let desktop = self.desktop.clone();
@@ -416,7 +601,7 @@ impl Agent {
         });
         let pictured = (|| -> Result<(Json, Option<Vec<u8>>), Error> {
             self.state.lock().unwrap().seen = Some((frame.clone(), shows));
-            let picture = Arc::new(self.desktop.composed(&frame, ask.width)?);
+            let picture = Arc::new(self.desktop.composed(&frame, &on, ask.width)?);
             let viewer = if ask.tiles && ask.push { self.watching(ask.width) } else { None };
             Ok(if let Some(v) = viewer {
                 let base = work.sent.as_ref().map_or(0, |s| s.0);
@@ -434,16 +619,28 @@ impl Agent {
         let listed = listing.map(|h| h.join().unwrap_or_default());
         let (mut out, strip) = pictured?;
         let t1 = monotonic();
-        let (w, h, scale) = self.desktop.screen();
+        let (w, h) = on.size();
         let (focused, frontmost) = self.desktop.focus();
-        let more = json!({"screen": [w, h], "scale": scale, "focused": focused, "frontmost": frontmost,
-                          "windows": self.desktop.windows(), "picture_ms": millis(t1 - t0),
-                          "clock": wire::wall_clock(), "tz": wire::time_zone()});
+        let mut windows = self.desktop.windows();
+        for w in windows.iter_mut() {
+            if let Value::Object(b) = w {
+                on.box_on_display(b);
+            }
+        }
+        let front = match choice.list.as_slice() {
+            [one] => one.id.clone(),
+            all => choice.front.and_then(|f| display::holding(all, f)).map_or(String::new(), |d| d.id.clone()),
+        };
+        let more = json!({"screen": [w, h], "scale": on.scale, "focused": focused, "frontmost": frontmost,
+                          "windows": windows, "picture_ms": millis(t1 - t0),
+                          "clock": wire::wall_clock(), "tz": wire::time_zone(), DISPLAY: on.id,
+                          DISPLAYS: choice.list.iter().map(Display::json).collect::<Vec<_>>(), FRONT_DISPLAY: front});
         for (k, v) in obj(more) {
             out.entry(k).or_insert(v);
         }
-        if let Some(list) = listed {
-            put_list(&mut out, list);
+        if let Some((mut list, cut)) = listed {
+            frames_on_display(&mut list, &on);
+            put_list(&mut out, (list, cut));
         }
         out.insert("ms".into(), json!(millis(monotonic() - t0)));
         Ok((out, strip))
@@ -501,7 +698,8 @@ impl Agent {
     /// The screen now, pushed to a watching host as the squares that changed (every square with `all`); nothing
     /// when none did. Called holding `work`.
     fn push(&self, work: &mut Work, v: &Viewer, all: bool) -> Result<(), Error> {
-        let picture = Arc::new(self.desktop.composed(&self.desktop.grab()?, v.width)?);
+        let on = self.display_named("")?;
+        let picture = Arc::new(self.desktop.composed(&self.desktop.grab(&on)?, &on, v.width)?);
         let base = if all { 0 } else { work.sent.as_ref().map_or(0, |s| s.0) };
         let (head, bytes) = self.squares(work, &picture, base, v.check)?;
         if all || head["tiles"].as_array().map_or(false, |t| !t.is_empty()) {
@@ -543,12 +741,12 @@ impl Agent {
         }
     }
 
-    /// Run an action's steps in order: a wait inside a seq is a pause.
-    /// Run an action's steps in order, the user's hand or keys stopping them (check_input), and an action whose keys
-    /// are for a window (Action.window) only with that window in front: else nothing more of it runs (window_changed;
-    /// a window that came up between the host's look and the keys, the review of 12-25).
-    fn perform(&self, a: &Action, generation: u64) -> Result<(), Error> {
-        for step in a.steps() {
+    /// Run an action's steps in order, its points on the display `on`: a wait inside a seq is a pause, and a switch of
+    /// display has the readings after it show another. The user's hand or keys stop them (check_input), and an action
+    /// whose keys are for a window (Action.window) runs only with that window in front: else nothing more of it runs
+    /// (window_changed; a window that came up between the host's look and the keys, the review of 12-25).
+    fn perform(&self, a: &Action, on: &Display, generation: u64) -> Result<(), Error> {
+        for step in on_desktop(a, on).steps() {
             self.desktop.check_input(generation)?;
             if !a.window.is_empty() {
                 let (front, _) = self.desktop.focus();
@@ -564,6 +762,8 @@ impl Agent {
                     std::thread::sleep(left.min(Duration::from_millis(20)));
                     self.desktop.check_input(generation)?;
                 }
+            } else if step.kind == SWITCH {
+                self.switch(&step)?;
             } else {
                 self.desktop.perform(&step)?;
             }
@@ -587,28 +787,36 @@ impl Agent {
         if action.as_ref().map_or(false, |a| a.kind == "wait") {
             return bad(r#"a wait is {"watch": seconds}"#);
         }
+        let on = self.display_named(action.as_ref().map_or("", |a| a.display.as_str()))?;
         if let Some(Value::Object(show)) = req.get("show") {   // the overlay goes up as the action starts, in one call
-            self.desktop.show(show);
+            self.desktop.show(&shown_on_desktop(show, &on), &on);
         }
         let mut work = self.work.lock().unwrap();
         self.rested();                                        // a screen still coming to rest after a look ends first
+        *self.watched.lock().unwrap() = Some(on.clone());     // what the waits after it watch
         if wire::flag(req.get("look")) && watch == 0.0 {
             let elements = wire::flag(req.get("elements"));
-            return self.act_and_look(&mut work, action.as_ref(), PictureAsk::from_body(&req), elements, generation);
+            let ask = PictureAsk::from_body(&req);
+            return self.act_and_look(&mut work, action.as_ref(), &on, ask, elements, generation);
+        }
+        if switching(action.as_ref()) {                       // the screen stays as it is: the next reading shows it
+            self.perform(action.as_ref().unwrap(), &on, generation)?;
+            return Ok((obj(json!({"ok": true, "waited": 0.0, "changed": true})), None));
         }
         let settle = wire::flag(req.get("settle"));
+        let shown = wire::flag(req.get("shown"));
         let last = self.state.lock().unwrap().seen.clone();
-        let busy = if settle || watch > 0.0 { self.busy()? } else { None };
+        let busy = if settle || watch > 0.0 { self.busy(&on)? } else { None };
         let before = match last {
             Some(seen) if watch > 0.0 => Some(seen),          // a wait runs from the picture the model decided on
             _ if settle || watch > 0.0 => {
                 let count = self.redraw_count();
-                Some((Arc::new(self.desktop.grab()?), count))
+                Some((Arc::new(self.desktop.grab(&on)?), count))
             }
             _ => None,
         };
         if let Some(a) = &action {
-            self.perform(a, generation)?;
+            self.perform(a, &on, generation)?;
         }
         let mut out = obj(json!({"ok": true, "waited": 0.0, "changed": false}));
         if let Some(went) = action.as_ref().and_then(Action::cut_short) {
@@ -618,6 +826,8 @@ impl Agent {
             let mut r = Rest::new(frame, count, busy, self.eyes.clone());
             let waited = if watch > 0.0 {
                 r.until(rest::REST, watch, watch + rest::LONGEST)?
+            } else if shown {
+                r.shown()?
             } else {
                 r.until(rest::REST, rest::NO_CHANGE, rest::LONGEST)?
             };
@@ -631,22 +841,32 @@ impl Agent {
     /// Run an action and look at the screen as soon as it has taken effect: once it has changed and held still for
     /// rest::LOOK_REST, or not changed for rest::LOOK_NO_CHANGE. A thread goes on watching until the screen comes
     /// to rest, and /settled says whether it moved on from the look. Called holding `work`.
-    fn act_and_look(self: &Arc<Self>, work: &mut Work, action: Option<&Action>, ask: PictureAsk, elements: bool,
-                    generation: u64) -> Result<Answer, Error> {
+    fn act_and_look(self: &Arc<Self>, work: &mut Work, action: Option<&Action>, on: &Display, ask: PictureAsk,
+                    elements: bool, generation: u64) -> Result<Answer, Error> {
         let t0 = monotonic();
-        let busy = self.busy()?;
+        if switching(action) {                                // nothing to wait for: the reading shows the display
+            self.perform(action.unwrap(), on, generation)?;
+            let resting = Arc::new(Resting { answer: Mutex::new(None), cond: Condvar::new() });
+            resting.finish(obj(json!({"moved": false, "waited": 0.0, "changed": false})));
+            self.state.lock().unwrap().resting = Some(resting);
+            let (reading, strip) = self.reading(work, None, ask, elements)?;
+            let out = obj(json!({"ok": true, "waited": 0.0, "changed": true, "grabs": 1, "look": reading,
+                                 "phases": {"before": 0.0, "act": millis(monotonic() - t0)}}));
+            return Ok((out, strip));
+        }
+        let busy = self.busy(on)?;
         let count = self.redraw_count();
-        let before = Arc::new(self.desktop.grab()?);
+        let before = Arc::new(self.desktop.grab(on)?);
         let t1 = monotonic();
         if let Some(a) = action {
-            self.perform(a, generation)?;
+            self.perform(a, on, generation)?;
         }
         let t2 = monotonic();
         let mut r = Rest::new(before, count, busy, self.eyes.clone());
         let waited = r.until(rest::LOOK_REST, rest::LOOK_NO_CHANGE, rest::LONGEST)?;
         let look = r.latest.clone();                          // small changes too: a ticked box, a digit typed
         let (grabs, was_changed) = (r.grabs, r.changed);
-        let (reading, strip) = self.reading(work, Some((look.clone(), r.seen)), ask, elements)?;
+        let (reading, strip) = self.reading(work, Some((look.clone(), r.seen, on.clone())), ask, elements)?;
         let resting = Arc::new(Resting { answer: Mutex::new(None), cond: Condvar::new() });
         self.state.lock().unwrap().resting = Some(resting.clone());
         std::thread::spawn(move || {

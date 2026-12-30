@@ -246,6 +246,32 @@ impl Rest {
         Ok(())
     }
 
+    /// Seconds waited until the action has shown on the screen: until a look shows the screen changed (beyond a small
+    /// box, what is busy on its own aside), the first change, or LOOK_NO_CHANGE has gone by without one. A step of a
+    /// run waits this long, not for the screen to come to rest, where the step after it is a click the core reads
+    /// under before it goes (POST /run's "shown"); the last step and one that brings another window or app forward
+    /// wait for the rest. No BUSY_REST here: that wait is for a change inside the busy box to show in a picture, and
+    /// none is taken. Within a run, the button the step before pressed is still animating (a GTK key's fade, 12
+    /// redraws in 0.2 s) and makes the keys a busy box: each key of a calculator waited BUSY_REST for its rest.
+    pub fn shown(&mut self) -> Result<f64, Error> {
+        let Some(redraws) = self.eyes.redraws.clone() else {
+            return self.polled(0.0, LOOK_NO_CHANGE, LONGEST);
+        };
+        loop {
+            let (count, fresh, at) = redraws.since(self.seen, self.busy);
+            if fresh {                                  // redrawn where it counts since the last look at it
+                self.look(count, at)?;
+            }
+            let waited = monotonic() - self.t0;
+            if self.changed || waited >= LOOK_NO_CHANGE {
+                return Ok(rounded(waited));
+            }
+            if !fresh {
+                redraws.wait(count, self.t0 + LOOK_NO_CHANGE - monotonic());
+            }
+        }
+    }
+
     /// Seconds waited, once the screen has changed and held still for `rest`, or not changed for `no_change`, or
     /// `longest` is up.
     pub fn until(&mut self, rest: f64, no_change: f64, longest: f64) -> Result<f64, Error> {

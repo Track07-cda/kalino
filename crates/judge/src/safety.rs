@@ -11,7 +11,7 @@
 
 use fancy_regex::Regex;
 use kalino_base::lang::{self, tr};
-use kalino_base::protocol::{step_parts, Element, Json, Step};
+use kalino_base::protocol::{step_parts, Element, Json, Step, CONTROL, REF};
 use kalino_base::{keys, py};
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -26,11 +26,33 @@ pub const CONTROL_ROLES: &[&str] = &["AXButton", "AXMenuItem", "AXMenuButton", "
     // the same controls as AT-SPI names them on Linux
     "push button", "toggle button", "menu item", "check menu item", "radio menu item", "link", "menu"];
 
+/// Links among CONTROL_ROLES: one opens a page or a box to write in, and sends nothing (X's Post in its side bar).
+pub const LINK_ROLES: &[&str] = &["AXLink", "link"];
+
 /// The kinds of act a step is asked about before it runs (kalino start --dangerously-skip-approvals leaves some or
 /// all out, the core's asks), each found by its words in every language: English counts whole, in its forms and with
 /// "re" in front (Resend, repay; "Eraser tool", "payload", "sender" and "Deleted Items" name no such act); Chinese
-/// wherever it is.
-pub const ACT_KINDS: &[&str] = &["send", "delete", "pay"];
+/// wherever it is. A step that carries the model's mark (EFFECT) is asked about for the act marked and for nothing else.
+pub use kalino_base::protocol::{ACT_KINDS, EFFECT};
+
+/// The kind of act the model marked a step with, if it is one asked about.
+fn marked<'a>(args: &Json, asks: &[&'a str]) -> Option<&'a str> {
+    let mark = args.get(EFFECT).and_then(Value::as_str)?;
+    asks.iter().copied().find(|k| *k == mark)
+}
+
+/// How a step the model marked is put to the user: by the name of what it clicks, its keys, or the kind of act.
+fn marked_why(kind: &str, args: &Json, act: &str) -> String {
+    let name = args.get("name").filter(|v| py::truthy(v)).map_or(String::new(), py::str_of);
+    let combo = keys::combo(&args.get("combo").map_or(String::new(), py::str_of));
+    if !name.is_empty() {
+        quoted(&name)
+    } else if kind == "keys" && !combo.is_empty() {
+        tr("the keys {combo}", &[("combo", &combo)])
+    } else {
+        kind_name(act)
+    }
+}
 
 fn found(kind: &str) -> &'static Regex {
     static KINDS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -125,13 +147,14 @@ fn coordinate(v: &Value) -> Option<f64> {
 }
 
 /// Whether two steps do the same: the same kinds on the same target with the same keys and text, each click within
-/// NEAR of the other's (a model asked again aims at the same control a few points off).
+/// NEAR of the other's (a model asked again aims at the same control a few points off, by a number of a later reading).
 pub fn same_step(a: &Step, b: &Step) -> bool {
     let (pa, pb) = (step_parts(&a.kind, &a.args), step_parts(&b.kind, &b.args));
     if a.kind != b.kind || a.target != b.target || pa.len() != pb.len() {
         return false;
     }
-    let rest = |x: &Json| Value::Object(x.iter().filter(|(k, _)| *k != "x" && *k != "y").map(|(k, v)| (k.clone(), v.clone())).collect());
+    let rest = |x: &Json| Value::Object(x.iter().filter(|(k, _)| !["x", "y", CONTROL, REF, EFFECT].contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone())).collect());
     for ((ka, xa), (kb, xb)) in pa.iter().zip(&pb) {
         if ka != kb || !py::same(&rest(xa), &rest(xb)) || xa.contains_key("x") != xb.contains_key("x") {
             return false;
@@ -162,6 +185,19 @@ pub fn framed(x: f64, y: f64, under: &Element, near: &[Element]) -> Option<Eleme
             let area = |e: &Element| e.frame.map_or(f64::INFINITY, |f| f.w.f() * f.h.f());
             area(a).total_cmp(&area(b))
         }).cloned()
+}
+
+/// How many places among `near` hold a control of this name (case aside): a control inside a bigger one of the same
+/// name (a menu item's text in the item) is in that one's place, and so is one of the same frame read twice.
+pub fn places_named(label: &str, near: &[Element]) -> usize {
+    let same: Vec<&Element> = near.iter().filter(|e| py::casefold(&e.label) == py::casefold(label)).collect();
+    let area = |e: &Element| e.frame.map_or(0.0, |f| f.w.f() * f.h.f());
+    let middle = |e: &Element| e.frame.map(|f| (f.x.f() + f.w.f() / 2.0, f.y.f() + f.h.f() / 2.0));
+    same.iter().enumerate().filter(|(i, e)| {
+        !same.iter().enumerate().any(|(j, o)| {
+            j != *i && middle(e).is_some_and(|(x, y)| holds(o, x, y)) && (area(o) > area(e) || (area(o) == area(e) && j < *i))
+        })
+    }).count()
 }
 
 /// Whether a click at (x, y), `under` it the control that makes it a step the user is asked about, lands on `control`,
@@ -262,46 +298,121 @@ pub fn for_deleting_alone(click: &Step, el: &Element, asks: &[&str]) -> bool {
 /// chart to delete it next ("Let me first delete the old chart by clicking on it") deletes nothing, and the button or
 /// menu item that deletes is checked when it is clicked. `asks`: the kinds of act asked about (ACT_KINDS).
 pub fn refuse(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]) -> String {
+    let mut whys: Vec<String> = Vec::new();
+    for (_, why) in asked_for(step, element, words, asks) {
+        if !whys.contains(&why) {
+            whys.push(why);
+        }
+    }
+    lang::listed(&whys)
+}
+
+/// The kinds of act a step waits for the user's yes for (refuse's), each once.
+pub fn act_kinds<'a>(step: &Step, element: Option<&Element>, words: bool, asks: &[&'a str]) -> Vec<&'a str> {
+    let mut kinds: Vec<&'a str> = Vec::new();
+    for (kind, _) in asked_for(step, element, words, asks) {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+/// Whether a click's control (or, where nothing is read under it, the model's name for it) is named by the word `why`
+/// quotes and nothing more, but for a shortcut in brackets after it and the marks that set a text's direction.
+fn named_alone(click: &Step, element: Option<&Element>, words: bool, why: &str) -> bool {
+    let word = why.trim_matches(|c| c == '“' || c == '”');
+    let bare = |text: &str| {
+        let text: String = text.chars().filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}')).collect();
+        text.split(['(', '\u{ff08}']).next().unwrap_or("").trim().to_string()   // a bracket, or a wide one
+    };
+    let mut names: Vec<String> = Vec::new();
+    if let Some(e) = element.filter(|e| CONTROL_ROLES.contains(&e.role.as_str())) {
+        names.extend([e.label.clone(), e.value.clone()]);
+    }
+    if words {
+        names.push(click.args.get("name").filter(|v| py::truthy(v)).map_or(String::new(), py::str_of));
+    }
+    names.iter().any(|n| bare(n).eq_ignore_ascii_case(word))
+}
+
+/// How many payments a step holds (a batch's each), as refuse asks about them.
+pub fn payments(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]) -> usize {
+    asked_for(step, element, words, asks).iter().filter(|(kind, _)| *kind == "pay").count()
+}
+
+/// A click the model left unmarked on a control whose name carries an act's word among others ("Pay now", "Schedule
+/// send"): it runs unasked (asked_for), and is told apart here to be counted; why it would have been asked about.
+pub fn unasked_act(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]) -> Option<String> {
+    if !matches!(step.kind.as_str(), "click" | "press") || !step.args.contains_key(EFFECT)
+        || marked(&step.args, asks).is_some() {
+        return None;
+    }
+    let mut bare = step.clone();
+    bare.args.remove(EFFECT);
+    let asked = asked_for(step, element, words, asks);
+    asked_for(&bare, element, words, asks).into_iter().find(|w| !asked.contains(w)).map(|(_, why)| why)
+}
+
+/// Each act a step waits for the user's yes for: its kind (one of `asks`) and why, as refuse says it.
+fn asked_for<'a>(step: &Step, element: Option<&Element>, words: bool, asks: &[&'a str]) -> Vec<(&'a str, String)> {
+    if step.kind != "seq" && step.args.contains_key(EFFECT) {
+        if let Some(act) = marked(&step.args, asks) {
+            return vec![(act, marked_why(&step.kind, &step.args, act))];
+        }
+        // unmarked by a model that marks: keys that send or delete and a command that erases ask all the same, and so
+        // does a control whose name is an act's word alone (a mark left out); a longer name (More send options,
+        // Schedule send) opens something on the way and asks nothing
+        let mut bare = step.clone();
+        bare.args.remove(EFFECT);
+        return match step.kind.as_str() {
+            "keys" | "type" => asked_for(&bare, element, words, asks),
+            "press" | "click" => asked_for(&bare, element, words, asks).into_iter()
+                .filter(|(_, why)| named_alone(&bare, element, words, why)).collect(),
+            _ => vec![],
+        };
+    }
     match step.kind.as_str() {
         "seq" => {                      // each act in it is named, once: a yes to the batch is a yes to them all
-            let mut whys: Vec<String> = Vec::new();
-            for (kind, args) in step_parts(&step.kind, &step.args) {
-                let why = refuse(&Step { kind, args, label: step.label.clone(), ..Step::default() }, element, words, asks);
-                if !why.is_empty() && !whys.contains(&why) {
-                    whys.push(why);
-                }
-            }
-            lang::listed(&whys)
+            step_parts(&step.kind, &step.args).into_iter()
+                .flat_map(|(kind, args)| asked_for(&Step { kind, args, label: step.label.clone(), ..Step::default() },
+                                                   element, words, asks))
+                .collect()
         }
         "keys" => {
             let combo = keys::combo(&step.args.get("combo").map_or(String::new(), py::str_of));
             let act = act_of(&combo);
-            if asks.contains(&act) { tr("the keys {combo}", &[("combo", &combo)]) } else { String::new() }
+            asks.iter().copied().find(|k| *k == act).map(|k| (k, tr("the keys {combo}", &[("combo", &combo)])))
+                .into_iter().collect()
         }
         "type" => {
             let text = step.args.get("text").map_or(String::new(), py::str_of);
-            let erased = if asks.contains(&"delete") { erasing(&text) } else { None };
-            erased.map_or(String::new(), |m| quoted(m.trim()))
+            let delete = asks.iter().copied().find(|k| *k == "delete");
+            delete.and_then(|k| erasing(&text).map(|m| (k, quoted(m.trim())))).into_iter().collect()
         }
         "press" | "click" => {
             let mut texts = Vec::new();
             if words {
-                texts.push(step.label.clone());
-                texts.push(step.args.get("name").filter(|v| py::truthy(v)).map_or(String::new(), py::str_of));
+                texts.push((step.label.clone(), false));
+                texts.push((step.args.get("name").filter(|v| py::truthy(v)).map_or(String::new(), py::str_of), false));
             }
             if let Some(e) = element.filter(|e| CONTROL_ROLES.contains(&e.role.as_str())) {
-                texts.push(e.label.clone());
-                texts.push(e.value.clone());
+                let link = LINK_ROLES.contains(&e.role.as_str());
+                texts.push((e.label.clone(), link));
+                texts.push((e.value.clone(), link));
             }
-            for text in &texts {
+            for (text, link) in &texts {
                 for kind in asks {
+                    if *link && *kind == "send" {
+                        continue;
+                    }
                     if let Ok(Some(m)) = found(kind).find(text) {
-                        return quoted(m.as_str());
+                        return vec![(*kind, quoted(m.as_str()))];
                     }
                 }
             }
-            String::new()
+            vec![]
         }
-        _ => String::new(),
+        _ => vec![],
     }
 }

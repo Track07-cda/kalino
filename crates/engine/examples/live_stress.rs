@@ -97,7 +97,7 @@ fn screen(rid: &str) -> Observation {
                   windows: vec![Window { id: "w1".into(), app: "Files".into(), title: "下载".into(), frame, document: String::new() }],
                   elements: vec![], elements_partial: false,
                   screen: Screen { width: 1920.into(), height: 1080.into(), scale: 1.0.into(), origin: "top-left".into() },
-                  image: String::new() }
+                  image: String::new(), displays: Default::default() }
 }
 
 #[derive(Default)]
@@ -271,9 +271,9 @@ impl Planner for Model {
         self.read.fetch_add(1, Ordering::SeqCst);
         Ok(true)
     }
-    fn check_yes(&self, c: &CheckYes) -> Result<bool, Failed> {
+    fn check_yes(&self, c: &CheckYes) -> Result<(bool, bool), Failed> {
         sleep(0.02);
-        Ok(c.answer.contains("可以"))
+        Ok((c.answer.contains("可以"), false))
     }
     fn check_done(&self, _c: &CheckDone) -> Result<(bool, String), Failed> {
         sleep(self.draw(|r| r.uniform(0.01, 0.1)));

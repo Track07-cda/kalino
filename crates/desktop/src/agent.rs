@@ -25,11 +25,12 @@ use crate::link::{exactly, object, Ender, Fault, Link};
 use kalino_base::frames::{jpeg_bytes, png_bytes, Canvas};
 use kalino_base::lexicon::caption;
 use kalino_base::places::AGENT_PORT;
-use kalino_base::protocol::{element_path, esc_counts, hand_counts, scrolled, step_parts, Action, Element, Num,
-                            Observation, Overlay, Rect, Screen, Show, Window};
+use kalino_base::protocol::{element_path, esc_counts, hand_counts, scrolled, step_parts, Action, Displays, Element,
+                            Num, Observation, Overlay, Rect, Screen, Show, Window};
 use kalino_base::{lang, py};
 use kalino_wire::action::{notches, PRESSES, SCROLLED};
 use kalino_wire::controls::{secret, BUDGET, ELEMENTS_PARTIAL, PARTIAL};
+use kalino_wire::display::{Display, DISPLAY, DISPLAYS, FRONT_DISPLAY};
 use kalino_wire::frame::{rgb_sum, Frame};
 use kalino_wire::route;
 use kalino_wire::wire::{self, Json, SQUARES};
@@ -46,6 +47,11 @@ const FIRST_PICTURE: Duration = Duration::from_secs(5);
 /// How many of the last pictures that came in squares are kept (squares): what the tests read of them is within the
 /// first few or the last.
 pub const SQUARES_KEPT: usize = 64;
+/// The latest looks whose times are kept (Desktop::took): the runtime asks for a look's as soon as it is back.
+const TOOK_KEPT: usize = 8;
+/// The latest readings whose displays are kept, by the reading's id: an action names the display of the reading it was
+/// planned from (wired).
+const DISPLAYS_KEPT: usize = 16;
 /// How long a picture named in an answer may take to come on the stream.
 const ON_THE_STREAM: Duration = Duration::from_secs(10);
 /// How long the stream may be silent: the agent sends a heartbeat every 5 s.
@@ -175,6 +181,12 @@ struct Inner {
     waits: Notes,
     lookups: Mutex<Vec<Value>>,
     rests: Notes,
+    /// how long the latest looks took, as the agent said (Desktop::took), the newest last, TOOK_KEPT at most; and the
+    /// look an action's last look was, which the screen's coming to rest is about
+    took: Mutex<VecDeque<(String, Json)>>,
+    looked: Mutex<String>,
+    /// the display each of the latest readings was of (DISPLAYS_KEPT), by the reading's id, the newest last
+    shown_on: Mutex<VecDeque<(String, String)>>,
     routes: Mutex<Option<HashSet<String>>>, // the routes the agent serves, once its /health has listed them
     closed: AtomicBool,
     quiet: (Mutex<()>, Condvar),            // woken at close
@@ -474,12 +486,51 @@ impl Inner {
             .map(element).collect::<Result<Vec<_>, Trouble>>()?;
         let screen = d.get("screen").and_then(Value::as_array).filter(|s| s.len() == 2)
             .ok_or_else(|| Trouble::Missing("a reading without its screen".into()))?;
+        self.noted_took(obs_id, d, elements.len());
+        let displays = displays_of(d);
+        if !displays.is_empty() {
+            let mut kept = self.shown_on.lock().unwrap_or_else(|e| e.into_inner());
+            kept.retain(|(id, _)| id != obs_id);
+            kept.push_back((obs_id.to_string(), displays.shown.clone()));
+            while kept.len() > DISPLAYS_KEPT {
+                kept.pop_front();
+            }
+        }
         Ok(Observation { obs_id: obs_id.into(), t: Num::Float(t), clock: s("clock"), tz: s("tz"), frontmost: s("frontmost"),
                          focused: s("focused"), windows, elements,
                          elements_partial: d.get(ELEMENTS_PARTIAL).is_some_and(py::truthy),
                          screen: Screen { width: Num::Float(number(screen.first())?), height: Num::Float(number(screen.get(1))?),
                                           scale: Num::Float(float(d.get("scale"), 1.0)), origin: "top-left".into() },
-                         image: path.display().to_string() })
+                         image: path.display().to_string(), displays })
+    }
+
+    /// The display the reading `obs_id` was of, by its id: what the points of an action planned from it are on ("" for
+    /// a reading not kept, or one that named none).
+    fn display_of(&self, obs_id: &str) -> String {
+        let kept = self.shown_on.lock().unwrap_or_else(|e| e.into_inner());
+        kept.iter().find(|(id, _)| id == obs_id).map_or(String::new(), |(_, d)| d.clone())
+    }
+
+    /// How long the reading `obs_id` took, as its answer `d` says (Desktop::took), with the `controls` read in it.
+    fn noted_took(&self, obs_id: &str, d: &Json, controls: usize) {
+        let mut took = Json::new();
+        for (said, kept) in [("ms", "reading_ms"), ("picture_ms", "picture_ms")] {
+            if let Some(ms) = d.get(said).filter(|v| v.is_number()) {
+                took.insert(kept.into(), ms.clone());
+            }
+        }
+        if d.contains_key("elements") {
+            took.insert("controls".into(), json!(controls));
+            if d.get(ELEMENTS_PARTIAL).is_some_and(py::truthy) {
+                took.insert("partial".into(), json!(true));
+            }
+        }
+        let mut kept = self.took.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(id, _)| id != obs_id);
+        kept.push_back((obs_id.to_string(), took));
+        while kept.len() > TOOK_KEPT {
+            kept.pop_front();
+        }
     }
 
     /// The overlay for an action: its label, and a ring where it lands when it lands on a point.
@@ -520,6 +571,22 @@ impl Inner {
         Ok((d, strip))
     }
 
+    /// An action run, with `rest` until the screen comes to rest after it, with `shown` too only until it has shown.
+    fn execute(&self, a: &Action, rest: bool, shown: bool) -> Result<Outcome, Trouble> {
+        let (d, _) = if a.kind == "wait" {
+            self.run(json!({"watch": float(a.args.get("seconds"), 1.0)}).as_object().cloned().unwrap_or_default())?
+        } else {
+            let mut body = json!({"action": wired(a, &self.display_of(&a.obs_id)), "settle": rest}).as_object()
+                .cloned().unwrap_or_default();
+            if shown {
+                body.insert("shown".into(), json!(true));
+            }
+            body.extend(self.shown(a));
+            self.run(body)?
+        };
+        Ok(outcome(a, &d))
+    }
+
     fn send_in_order(self: &Arc<Self>, what: Value) {
         if !self.o.overlay || self.closed() {
             return;
@@ -549,14 +616,26 @@ impl Inner {
     }
 }
 
-/// An action as the agent takes it: what to do, and for a step whose keys reach whatever window is in front (PRESSES)
-/// the window they are for, which the agent has in front before it presses them (or runs nothing: window_changed).
-fn wired(a: &Action) -> Value {
+/// An action as the agent takes it: what to do, for a step whose keys reach whatever window is in front (PRESSES) the
+/// window they are for, which the agent has in front before it presses them (or runs nothing: window_changed), and the
+/// display its points are on (`display`, the one of the reading it was planned from; "" for the agent's last).
+fn wired(a: &Action, display: &str) -> Value {
     let mut wire = json!({"kind": a.kind, "target": a.target, "args": a.args});
     if PRESSES.contains(&a.kind.as_str()) && !a.window.is_empty() {
         wire["window"] = json!(a.window);
     }
+    if !display.is_empty() {
+        wire[DISPLAY] = json!(display);
+    }
     wire
+}
+
+/// The displays a reading tells of (kalino_wire's display.rs); none where the agent tells none.
+fn displays_of(d: &Json) -> Displays {
+    let all: Vec<Display> = d.get(DISPLAYS).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter()
+        .filter_map(Display::from_json).collect();
+    let id = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    if all.is_empty() { Displays::default() } else { Displays { all, shown: id(DISPLAY), front: id(FRONT_DISPLAY) } }
 }
 
 fn ok(d: &Json) -> bool {
@@ -597,6 +676,7 @@ impl AgentDesktop {
             pictures: Mutex::new(()),
             changes: AtomicUsize::new(0), written: Mutex::new(None),
             waits: Notes::default(), lookups: Mutex::new(Vec::new()), rests: Notes::default(),
+            took: Mutex::new(VecDeque::new()), looked: Mutex::new(String::new()), shown_on: Mutex::new(VecDeque::new()),
             routes: Mutex::new(None), closed: AtomicBool::new(false), quiet: (Mutex::new(()), Condvar::new()),
             lines: Mutex::new(None), pending: AtomicUsize::new(0), subtitle: Mutex::new(None), o,
         }) })
@@ -682,15 +762,12 @@ impl Desktop for AgentDesktop {
     }
 
     fn execute(&self, a: &Action, rest: bool) -> Result<Outcome, Trouble> {
-        let i = &self.inner;
-        let (d, _) = if a.kind == "wait" {
-            i.run(json!({"watch": float(a.args.get("seconds"), 1.0)}).as_object().cloned().unwrap_or_default())?
-        } else {
-            let mut body = json!({"action": wired(a), "settle": rest}).as_object().cloned().unwrap_or_default();
-            body.extend(i.shown(a));
-            i.run(body)?
-        };
-        Ok(outcome(a, &d))
+        self.inner.execute(a, rest, false)
+    }
+
+    /// An agent that knows no "shown" waits for the screen to come to rest.
+    fn execute_shown(&self, a: &Action) -> Result<Outcome, Trouble> {
+        self.inner.execute(a, true, true)
     }
 
     fn serves(&self, name: &str) -> bool {
@@ -705,7 +782,9 @@ impl Desktop for AgentDesktop {
         let went;
         {
             let _one = i.pictures.lock().unwrap_or_else(|e| e.into_inner());
-            let mut body = json!({"action": wired(a), "look": true}).as_object().cloned().unwrap_or_default();
+            *i.looked.lock().unwrap_or_else(|e| e.into_inner()) = obs_id.to_string();
+            let mut body = json!({"action": wired(a, &i.display_of(&a.obs_id)), "look": true}).as_object().cloned()
+                .unwrap_or_default();
             body.extend(i.ask().into_iter().map(|(k, v)| (k.to_string(), v)));
             body.extend(i.shown(a));
             let (d, strip) = i.run(body)?;
@@ -727,7 +806,19 @@ impl Desktop for AgentDesktop {
         let rest: Json = ["moved", "waited", "changed", "grabs"].iter()
             .map(|k| (k.to_string(), d.get(*k).cloned().unwrap_or(Value::Null))).collect();
         self.inner.rests.note(&rest);
+        if let Some(waited) = d.get("waited").filter(|v| v.is_number()) {
+            let looked = self.inner.looked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut kept = self.inner.took.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, took)) = kept.iter_mut().find(|(id, _)| *id == looked) {
+                took.insert("rested".into(), waited.clone());
+            }
+        }
         Ok(d.get("moved").map_or(true, py::truthy))
+    }
+
+    fn took(&self, obs_id: &str) -> Json {
+        let kept = self.inner.took.lock().unwrap_or_else(|e| e.into_inner());
+        kept.iter().find(|(id, _)| id == obs_id).map(|(_, t)| t.clone()).unwrap_or_default()
     }
 
     /// The controls at a point of the screen, the deepest first, up to their window, as the agent reads them from
@@ -796,7 +887,7 @@ impl Desktop for AgentDesktop {
     /// none). Lines go out in order, on a thread of their own.
     fn chat(&self, who: &str, text: &str, key: &str, detail: &str, tone: &str) {
         let line: Json = [("who", who), ("text", text), ("key", key), ("detail", detail), ("tone", tone)].iter()
-            .filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.to_string(), json!(v))).collect();
+            .filter(|(k, v)| *k == "text" || !v.is_empty()).map(|(k, v)| (k.to_string(), json!(v))).collect();
         self.inner.send_in_order(json!({"chat": line}));
     }
 

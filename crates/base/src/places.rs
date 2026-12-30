@@ -217,7 +217,10 @@ fn same(a: &Path, b: &Path) -> bool {
 pub fn write_private(path: &Path, data: &Value) -> io::Result<()> {
     private_folder(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    // the process and a count of its own: two threads writing at once each write a file of their own
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp = path.with_file_name(format!("{name}.{}.{n}.tmp", std::process::id()));
     let mut open = OpenOptions::new();
     open.write(true).create(true).truncate(true);
     #[cfg(unix)]

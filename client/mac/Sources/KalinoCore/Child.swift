@@ -171,7 +171,8 @@ public final class Child: @unchecked Sendable {
         guard FileManager.default.isExecutableFile(atPath: program) else {
             lock.withLock {
                 missing = true
-                output.put(Data((Lang.tr("Kalino is not at {path}: install it again", ["path": program]) + "\n").utf8))
+                let why = Lang.tr("Kalino was not found at {path}: reinstall it", ["path": program])
+                output.put(Data((why + "\n").utf8))
             }
             changed?(false)
             finished?(-1)
@@ -235,8 +236,8 @@ public final class Child: @unchecked Sendable {
         }
         let (stopped, ran, said) = lock.withLock { (stopping, monotonic() - startedAt, thisRun.all) }
         if !once && !stopped && status == 2 && ran < Child.quick && said.contains(where: { $0.hasPrefix("usage: ") }) {
-            let why = Lang.tr("Kalino at {path} does not take how the app starts it, so it is not started again: "
-                              + "install Kalino again", ["path": program])
+            let why = Lang.tr("Kalino at {path} does not support how the app starts it and was not restarted: "
+                              + "reinstall Kalino", ["path": program])
             lock.withLock {
                 refused = true
                 output.put(Data((why + "\n").utf8))

@@ -7,6 +7,7 @@
 use kalino_base::lang::tr;
 use kalino_base::places;
 use kalino_desktop::own;
+use kalino_voice::levels;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,20 +53,31 @@ pub const EFFORTS: [&str; 3] = ["xhigh", "medium", "low"];
 pub const STEPS: [&str; 4] = ["10", "15", "30", "50"];
 const STEPS_UNCHOSEN: &str = "30";
 
+/// The most a speech API may spend in all, in US dollars (the setting audio_cap): the ledger's cap (hearing's billed).
+pub const AUDIO_CAPS: [&str; 5] = ["1", "2", "5", "10", "20"];
+const AUDIO_CAP_UNCHOSEN: &str = "5";
+
 /// "lang" left to the system: the first of its languages that Kalino speaks, else English (lang::current).
 pub const SYSTEM: &str = "system";
 
-pub const ITEMS: [Item; 7] = [
+pub const ITEMS: [Item; 11] = [
     Item { name: "lang", group: "general", kind: Kind::Choice, title: "Language", help: "", choices: &[] },
     Item { name: "records", group: "records", kind: Kind::Folder, title: "Data location",
            help: "", choices: &[] },
-    Item { name: "listen_key", group: "voice", kind: Kind::Keys, title: "Shortcut",
+    Item { name: "listen_key", group: "voice", kind: Kind::Keys, title: "Listening shortcut",
            help: "Change it in the menu bar", choices: &[] },
     Item { name: "always_listen", group: "voice", kind: Kind::Switch, title: "Always listen", help: "", choices: &[] },
+    Item { name: "sensitivity", group: "voice", kind: Kind::Choice, title: "Sensitivity", help: "",
+           choices: &levels::SENSITIVITIES },
+    Item { name: "pause", group: "voice", kind: Kind::Choice, title: "Pause length", help: "", choices: &levels::PAUSES },
     Item { name: "fast", group: "model", kind: Kind::Switch, title: "Fast mode",
            help: "Faster replies; uses more of the ChatGPT plan", choices: &[] },
     Item { name: "effort", group: "model", kind: Kind::Choice, title: "Thinking level", help: "", choices: &EFFORTS },
     Item { name: "steps", group: "model", kind: Kind::Choice, title: "Max steps per reply", help: "", choices: &STEPS },
+    Item { name: "check_updates", group: "general", kind: Kind::Switch, title: "Check for updates automatically",
+           help: "", choices: &[] },
+    Item { name: "audio_cap", group: "voice", kind: Kind::Choice, title: "Speech spending cap", help: "",
+           choices: &AUDIO_CAPS },
 ];
 
 /// The settings file: the one lang keeps the language in.
@@ -92,7 +104,13 @@ fn label(item: &Item, choice: &str) -> String {
         ("effort", "xhigh") => tr("High", &[]),
         ("effort", "medium") => tr("Medium", &[]),
         ("effort", "low") => tr("Low", &[]),
+        ("sensitivity", "high") => tr("High", &[]),
+        ("sensitivity" | "pause", "medium") => tr("Medium", &[]),
+        ("sensitivity", "low") => tr("Low", &[]),
+        ("pause", "short") => tr("Short", &[]),
+        ("pause", "long") => tr("Long", &[]),
         ("steps", n) => n.to_string(),
+        ("audio_cap", n) => format!("${n}"),
         _ => tr(choice, &[]),
     }
 }
@@ -127,8 +145,9 @@ pub fn kept() -> Map<String, Value> {
 static SAID_UNREAD: AtomicBool = AtomicBool::new(false);
 
 /// What stands for settings.json while it is there and cannot be read, with no reading of it before to go on with: the
-/// microphone hears only when asked, as the file may say and cannot tell; the rest, the defaults.
-pub const UNREAD: [(&str, bool); 1] = [("always_listen", false)];
+/// microphone hears only when asked, and the releases are looked at only when asked, as the file may say and cannot
+/// tell; the rest, the defaults.
+pub const UNREAD: [(&str, bool); 2] = [("always_listen", false), ("check_updates", false)];
 
 pub fn kept_in(file: &Path) -> Map<String, Value> {
     read_in(file).unwrap_or_else(|| UNREAD.iter().map(|(k, v)| (k.to_string(), json!(v))).collect())
@@ -145,8 +164,8 @@ pub fn read_in(file: &Path) -> Option<Map<String, Value>> {
                     Err(e) => e.to_string(),
                     _ => tr("it is no JSON object", &[]),
                 };
-                eprintln!("kalino: {}", tr("{file} cannot be read ({why}), so until it can the settings are the \
-                                            defaults and the microphone hears only when asked",
+                eprintln!("kalino: {}", tr("{file} cannot be read ({why}); default settings apply until it can, and \
+                                            the microphone listens only on request",
                                            &[("file", &file.display().to_string()), ("why", &why)]));
             }
             None
@@ -159,10 +178,12 @@ pub fn default_of(item: &Item, os: &str) -> Value {
     match item.name {
         "records" => json!(places::kalino().join(places::RUNS).display().to_string()),
         "listen_key" => json!(own::system(os).listen_key.into_iter().collect::<Vec<_>>()),
-        "always_listen" => json!(true),
+        "always_listen" | "check_updates" => json!(true),
         "fast" => json!(false),
         "lang" => json!(SYSTEM),
         "steps" => json!(STEPS_UNCHOSEN),
+        "audio_cap" => json!(AUDIO_CAP_UNCHOSEN),
+        "sensitivity" | "pause" => json!(levels::MEDIUM),
         _ => json!("low"),
     }
 }
@@ -192,11 +213,19 @@ fn shaped(item: &Item, v: &Value) -> bool {
 /// shape (written by hand), for which its default counts; None where it keeps none, or one that counts.
 pub fn unused(kept: &Map<String, Value>, item: &Item, os: &str) -> Option<String> {
     let held = held(kept, item, os).filter(|v| !shaped(item, v))?;
-    Some(tr("{name} in the settings file is {value}, which can't be used, so its default counts",
+    Some(tr("{name} in the settings file is {value}, which is invalid; the default is used",
             &[("name", item.name), ("value", &held.to_string())]))
 }
 
 static SAID_UNUSED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// The voice heard as the settings in `kept` say, on the system `os`: its sensitivity and pause length (crates/voice's
+/// levels), from the next thing said on.
+pub fn hear_as(kept: &Map<String, Value>, os: &str) {
+    let named = |name: &str| value_in(kept, item(name).expect("a setting of ITEMS"), os).as_str().unwrap_or("").to_string();
+    levels::set_sensitivity(&named("sensitivity"));
+    levels::set_pause(&named("pause"));
+}
 
 /// A setting's value now, on this machine. One kept that does not count (unused) is said once.
 pub fn value(name: &str) -> Value {
@@ -235,6 +264,12 @@ pub fn steps_of(value: &Value) -> i64 {
 /// Whether a ChatGPT plan is asked for its fast mode unless this run says (the setting fast).
 pub fn fast() -> bool {
     value("fast").as_bool().unwrap_or(false)
+}
+
+/// Whether the releases are looked at once a day by themselves (update's daily), as `kept` (what settings.json keeps)
+/// has it on the system `os` (the setting check_updates).
+pub fn checks_updates(kept: &Map<String, Value>, os: &str) -> bool {
+    value_in(kept, item("check_updates").expect("a setting of ITEMS"), os) == json!(true)
 }
 
 /// `given` as a value of `item`, or why it cannot be one. A folder is made when it is missing and must take a file; a
@@ -334,21 +369,21 @@ pub fn set_in(file: &Path, name: &str, given: Option<&Value>, os: &str) -> Resul
 }
 
 /// Whether a setting counts with the provider in use (`using`, "" for none): fast mode only with a ChatGPT plan; the
-/// steps per reply with the planners that take them (live's: a ChatGPT plan, the APIs, a server's model in their
-/// form), and so not with Claude, whose planner takes none.
-pub fn counts(item: &Item, using: &str) -> bool {
+/// steps per reply with none yet, and with a planner that takes them (`one_call`: providers' acts_in_one_call), so not
+/// with Claude nor a Qwen on one's own server. Until 12-28 a Qwen server's settings showed the steps, which did nothing.
+pub fn counts(item: &Item, using: &str, one_call: bool) -> bool {
     match item.name {
         "fast" => using == "chatgpt",
-        "steps" => using != "claude",
+        "steps" => using.is_empty() || one_call,
         _ => true,
     }
 }
 
-/// The config message's items: every setting the system `os` has that counts with the provider in use (`using`), as
-/// it is now there, in the user's language, with `refused` (a setting's name and why the value given it was not taken)
-/// in that one's note.
-pub fn items(kept: &Map<String, Value>, os: &str, using: &str, refused: Option<(&str, &str)>) -> Value {
-    Value::Array(ITEMS.iter().filter(|i| on(i, os) && counts(i, using)).map(|i| {
+/// The config message's items: every setting the system `os` has that counts with the provider in use (`using`, its
+/// planner's actions in one call or not: `one_call`), as it is now there, in the user's language, with `refused` (a
+/// setting's name and why the value given it was not taken) in that one's note.
+pub fn items(kept: &Map<String, Value>, os: &str, using: &str, one_call: bool, refused: Option<(&str, &str)>) -> Value {
+    Value::Array(ITEMS.iter().filter(|i| on(i, os) && counts(i, using, one_call)).map(|i| {
         let mut one = Map::new();
         one.insert("name".into(), json!(i.name));
         one.insert("title".into(), json!(tr(i.title, &[])));

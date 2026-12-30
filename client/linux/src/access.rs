@@ -37,15 +37,21 @@ const EMBEDS: u32 = 13;
 
 /// AT-SPI's state bits, as GetState gives them (its two words, the low one first).
 pub mod state {
+    pub const ACTIVE: u64 = 1 << 1;
     pub const CHECKED: u64 = 1 << 4;
     pub const EDITABLE: u64 = 1 << 7;
-    pub const ENABLED: u64 = 1 << 8;
     pub const SELECTED: u64 = 1 << 23;
     pub const SENSITIVE: u64 = 1 << 24;
     pub const SHOWING: u64 = 1 << 25;
     pub const VISIBLE: u64 = 1 << 30;
 }
 use state::*;
+
+/// Whether a control can be used: it is sensitive. GTK 4.14 says no more (it never says enabled); the other toolkits
+/// take both away from a control that is off.
+fn usable(states: u64) -> bool {
+    states & SENSITIVE != 0
+}
 
 /// What the agent asks AT-SPI of an object, and has it do: the bus's answers (Dbus), or a test's.
 pub trait Atspi {
@@ -78,11 +84,94 @@ pub trait Atspi {
     fn index(&self, n: &Node) -> Result<i32>;
     /// Have `holder` select what it holds at `index`.
     fn select(&self, holder: &Node, index: i32) -> Result<bool>;
+    /// The process of an application (its connection to the bus).
+    fn pid(&self, _app: &Node) -> Result<u32> {
+        Err(zbus::Error::Failure("no process here".into()))
+    }
 }
 
-/// AT-SPI on the bus: each question one call, to a proxy that keeps no copy of the object's properties (a proxy that
-/// did would ask the bus to tell it of each change, a call or two more for every object).
-pub struct Dbus<'a>(pub &'a Connection);
+/// How a window's own coordinates come to the screen's pixels (Wayland): times `k`, then `by` further right and down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placing {
+    pub by: (f64, f64),
+    pub k: f64,
+}
+
+impl Placing {
+    /// Moved alone, a pixel for a pixel.
+    pub fn at(by: (i32, i32)) -> Placing {
+        Placing { by: (f64::from(by.0), f64::from(by.1)), k: 1.0 }
+    }
+
+    /// A box of the window's own on the screen.
+    pub fn place(&self, (l, t, w, h): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let k = self.k;
+        ((f64::from(l) * k + self.by.0).round() as i32, (f64::from(t) * k + self.by.1).round() as i32,
+         (f64::from(w) * k).round() as i32, (f64::from(h) * k).round() as i32)
+    }
+
+    /// A point of the screen in the window's own coordinates.
+    fn back(&self, x: i32, y: i32) -> (i32, i32) {
+        (((f64::from(x) - self.by.0) / self.k).round() as i32, ((f64::from(y) - self.by.1) / self.k).round() as i32)
+    }
+}
+
+impl Default for Placing {
+    fn default() -> Placing {
+        Placing::at((0, 0))
+    }
+}
+
+/// AT-SPI with each window's own coordinates put onto the screen (Wayland, Placing), and points asked of it put back.
+pub struct Shifted<'a, A: Atspi> {
+    pub bus: &'a A,
+    pub by: Placing,
+}
+
+impl<A: Atspi> Atspi for Shifted<'_, A> {
+    fn children(&self, n: &Node) -> Result<Vec<Node>> { self.bus.children(n) }
+    fn child_count(&self, n: &Node) -> Result<i32> { self.bus.child_count(n) }
+    fn parent(&self, n: &Node) -> Result<Node> { self.bus.parent(n) }
+    fn role(&self, n: &Node) -> Result<String> { self.bus.role(n) }
+    fn name(&self, n: &Node) -> Result<String> { self.bus.name(n) }
+    fn description(&self, n: &Node) -> Result<String> { self.bus.description(n) }
+    fn states(&self, n: &Node) -> Result<u64> { self.bus.states(n) }
+    fn interfaces(&self, n: &Node) -> Result<Vec<String>> { self.bus.interfaces(n) }
+    fn embeds(&self, n: &Node) -> Result<Vec<Node>> { self.bus.embeds(n) }
+    /// A box with no place (a toolkit's i32::MIN for what does not show) stays where it is.
+    fn extents(&self, n: &Node) -> Result<(i32, i32, i32, i32)> {
+        let b = self.bus.extents(n)?;
+        Ok(if b.0 == i32::MIN || b.1 == i32::MIN { b } else { self.by.place(b) })
+    }
+    fn contains(&self, n: &Node, x: i32, y: i32) -> Result<bool> {
+        let (x, y) = self.by.back(x, y);
+        self.bus.contains(n, x, y)
+    }
+    fn at_point(&self, n: &Node, x: i32, y: i32) -> Result<Node> {
+        let (x, y) = self.by.back(x, y);
+        self.bus.at_point(n, x, y)
+    }
+    fn actions(&self, n: &Node) -> Result<Vec<String>> { self.bus.actions(n) }
+    fn act(&self, n: &Node, index: i32) -> Result<bool> { self.bus.act(n, index) }
+    fn text(&self, n: &Node, most: i32) -> Result<String> { self.bus.text(n, most) }
+    fn value(&self, n: &Node) -> Result<f64> { self.bus.value(n) }
+    fn set_text(&self, n: &Node, text: &str) -> Result<bool> { self.bus.set_text(n, text) }
+    fn set_value(&self, n: &Node, value: f64) -> Result<()> { self.bus.set_value(n, value) }
+    fn focus(&self, n: &Node) -> Result<bool> { self.bus.focus(n) }
+    fn index(&self, n: &Node) -> Result<i32> { self.bus.index(n) }
+    fn select(&self, holder: &Node, index: i32) -> Result<bool> { self.bus.select(holder, index) }
+    fn pid(&self, app: &Node) -> Result<u32> { self.bus.pid(app) }
+}
+
+/// The coordinates boxes are asked in: the screen's, real on X11; or each window's own, on Wayland, where the screen's
+/// are not (GTK 4 says 0 for every place, other toolkits their surface's own; trials of 12-28).
+pub const SCREEN: u32 = 0;
+pub const WINDOW: u32 = 1;
+
+/// AT-SPI on the bus, boxes in coordinates of that kind (SCREEN, WINDOW): each question one call, to a proxy that
+/// keeps no copy of the object's properties (a proxy that did would ask the bus to tell it of each change, a call or
+/// two more for every object).
+pub struct Dbus<'a>(pub &'a Connection, pub u32);
 
 impl Dbus<'_> {
     fn on<'n>(&self, n: &'n Node, interface: &'static str) -> Result<Proxy<'n>> {
@@ -106,7 +195,8 @@ impl Atspi for Dbus<'_> {
         self.on(n, ACC)?.get_property("Parent")
     }
     fn role(&self, n: &Node) -> Result<String> {
-        self.on(n, ACC)?.call("GetRoleName", &())
+        let number: u32 = self.on(n, ACC)?.call("GetRole", &())?;
+        Ok(ROLES.get(number as usize).unwrap_or(&"unknown").to_string())
     }
     fn name(&self, n: &Node) -> Result<String> {
         self.on(n, ACC)?.get_property("Name")
@@ -126,13 +216,13 @@ impl Atspi for Dbus<'_> {
         Ok(set.into_iter().filter(|(kind, _)| *kind == EMBEDS).flat_map(|(_, to)| to).collect())
     }
     fn extents(&self, n: &Node) -> Result<(i32, i32, i32, i32)> {
-        self.on(n, COMPONENT)?.call("GetExtents", &(0u32,))
+        self.on(n, COMPONENT)?.call("GetExtents", &(self.1,))
     }
     fn contains(&self, n: &Node, x: i32, y: i32) -> Result<bool> {
-        self.on(n, COMPONENT)?.call("Contains", &(x, y, 0u32))
+        self.on(n, COMPONENT)?.call("Contains", &(x, y, self.1))
     }
     fn at_point(&self, n: &Node, x: i32, y: i32) -> Result<Node> {
-        self.on(n, COMPONENT)?.call("GetAccessibleAtPoint", &(x, y, 0u32))
+        self.on(n, COMPONENT)?.call("GetAccessibleAtPoint", &(x, y, self.1))
     }
     /// Each action's name by itself: GetActions has the app put together every action's description and key binding
     /// too, and Firefox (141, on Ubuntu) crashed in that call while its page was being built.
@@ -167,6 +257,10 @@ impl Atspi for Dbus<'_> {
     fn select(&self, holder: &Node, index: i32) -> Result<bool> {
         self.on(holder, SELECTION)?.call("SelectChild", &(index,))
     }
+    fn pid(&self, app: &Node) -> Result<u32> {
+        self.0.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"),
+                           "GetConnectionUnixProcessID", &(app.0.as_str(),))?.body().deserialize()
+    }
 }
 
 fn bus() -> Result<Connection> {
@@ -179,9 +273,32 @@ fn bus() -> Result<Connection> {
 }
 
 /// The registry's root, whose children are the applications.
-fn registry() -> Node {
+pub fn registry() -> Node {
     (REGISTRY.into(), ObjectPath::from_str_unchecked(ROOT).into())
 }
+
+/// AT-SPI's roles by their number (AtspiRole), in the names libatspi gives them. A role is asked for by its number
+/// (GetRole): GTK 4.14's GetRoleName answers in its own words ("generic", "text box", "checkbox"; a window
+/// "application").
+const ROLES: [&str; 130] = [
+    "invalid", "accelerator label", "alert", "animation", "arrow", "calendar", "canvas", "check box",
+    "check menu item", "color chooser", "column header", "combo box", "date editor", "desktop icon", "desktop frame",
+    "dial", "dialog", "directory pane", "drawing area", "file chooser", "filler", "focus traversable", "font chooser",
+    "frame", "glass pane", "html container", "icon", "image", "internal frame", "label", "layered pane", "list",
+    "list item", "menu", "menu bar", "menu item", "option pane", "page tab", "page tab list", "panel",
+    "password text", "popup menu", "progress bar", "push button", "radio button", "radio menu item", "root pane",
+    "row header", "scroll bar", "scroll pane", "separator", "slider", "spin button", "split pane", "status bar",
+    "table", "table cell", "table column header", "table row header", "tearoff menu item", "terminal", "text",
+    "toggle button", "tool bar", "tool tip", "tree", "tree table", "unknown", "viewport", "window", "extended",
+    "header", "footer", "paragraph", "ruler", "application", "autocomplete", "editbar", "embedded", "entry", "chart",
+    "caption", "document frame", "heading", "page", "section", "redundant object", "form", "link",
+    "input method window", "table row", "tree item", "document spreadsheet", "document presentation", "document text",
+    "document web", "document email", "comment", "list box", "grouping", "image map", "notification", "info bar",
+    "level bar", "title bar", "block quote", "audio", "video", "definition", "article", "landmark", "log", "marquee",
+    "math", "rating", "timer", "static", "math fraction", "math root", "subscript", "superscript", "description list",
+    "description term", "description value", "footnote", "content deletion", "content insertion", "mark",
+    "suggestion", "push button menu"
+];
 
 /// Whether a node names an object: none where an answer names nothing.
 fn real(n: &Node) -> bool {
@@ -383,7 +500,7 @@ fn nearby<A: Atspi>(
                 | "tree item"
                 | "table cell"
         ) {
-            if state & ENABLED != 0 && state & SENSITIVE != 0 {
+            if usable(state) {
                 let name = bus.name(&node)?;
                 let center = |offset: i32, length: i32| {
                     (f64::from(offset) + f64::from(length) * 0.5).round_ties_even() as i32
@@ -502,7 +619,7 @@ impl<A: Atspi> Tree for Window<'_, A> {
             role,
             label: label.trim().chars().take(LONGEST).collect(),
             area: self.bus.extents(n).ok().and_then(area),
-            live: states & (VISIBLE | ENABLED | SENSITIVE) == VISIBLE | ENABLED | SENSITIVE,
+            live: states & VISIBLE != 0 && usable(states),
         }
     }
 
@@ -576,14 +693,71 @@ fn listed<A: Atspi>(
         return Ok((Vec::new(), true));
     };
     *front.lock().unwrap() = Some((title.to_string(), app.clone(), window.clone()));
-    let shown = popups(bus, &app, &window, start, until.saturating_duration_since(start))?;
+    window_list(bus, (&app, &window, title), screen, clear, until)
+}
+
+/// The list of one window's controls (controls::elements), with its app's open menus and popups, read until `until`.
+pub fn window_list<A: Atspi>(
+    bus: &A,
+    (app, window, title): (&Node, &Node, &str),
+    screen: (f64, f64),
+    clear: Clear,
+    until: Instant,
+) -> Result<(Vec<(Node, Control, Details)>, bool)> {
+    let start = Instant::now();
+    let shown = popups(bus, app, window, start, until.saturating_duration_since(start))?;
     let there = |x: f64, y: f64| clear(x, y, title);
     // what lies on top read first (the app's open menus and popups), then the page the window shows, then the window's
     // own: a browser's tool bars and menus take the time before the page otherwise
-    let page = bus.embeds(&window).ok().and_then(|p| p.into_iter().find(real));
+    let page = bus.embeds(window).ok().and_then(|p| p.into_iter().find(real));
     let tree = Window::new(bus, &there, &shown, page.clone());
-    let tops = shown.into_iter().chain(page).chain(std::iter::once(window)).collect();
+    let tops = shown.into_iter().chain(page).chain(std::iter::once(window.clone())).collect();
     Ok(controls::elements(&tree, tops, Area { x: 0.0, y: 0.0, w: screen.0, h: screen.1 }, until))
+}
+
+/// A window an application shows, as AT-SPI tells it (Wayland's list of windows, where the windows themselves are
+/// the compositor's alone): its application and itself, the application's name and process, its title, its box in
+/// its own coordinates, and whether it is the active one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Top {
+    pub app: Node,
+    pub window: Node,
+    pub app_name: String,
+    pub pid: Option<u32>,
+    pub title: String,
+    pub frame: (i32, i32, i32, i32),
+    pub active: bool,
+}
+
+/// The roles of what an application shows as a window of its own.
+const TOPS: [&str; 5] = ["frame", "window", "dialog", "file chooser", "alert"];
+
+/// Every window the applications show (TOPS that show), until `until`; GNOME Shell's own left out (its stage is read
+/// apart: stage).
+pub fn tops<A: Atspi>(bus: &A, until: Instant) -> Vec<Top> {
+    let mut out = Vec::new();
+    for app in bus.children(&registry()).unwrap_or_default() {
+        if Instant::now() > until {
+            break;
+        }
+        let app_name = bus.name(&app).unwrap_or_default();
+        if app_name == "gnome-shell" {
+            continue;
+        }
+        let Ok(windows) = bus.children(&app) else { continue };
+        let pid = (!windows.is_empty()).then(|| bus.pid(&app).ok()).flatten();
+        for window in windows.into_iter().filter(real) {
+            let states = bus.states(&window).unwrap_or(0);
+            if states & SHOWING == 0 || !bus.role(&window).is_ok_and(|r| TOPS.contains(&r.as_str())) {
+                continue;
+            }
+            let Ok(frame) = bus.extents(&window) else { continue };
+            let title = bus.name(&window).unwrap_or_default();
+            out.push(Top { app: app.clone(), window, app_name: app_name.clone(), pid, title, frame,
+                           active: states & ACTIVE != 0 });
+        }
+    }
+    out
 }
 
 /// What an action by a ref of the list comes to: a click at a point (the control's middle, as it shows now), or
@@ -623,29 +797,89 @@ fn landing<A: Atspi>(bus: &A, n: &Node, screen: (f64, f64), clear: Clear) -> Opt
     (at && (popup || clear(x, y, &bus.name(&top).unwrap_or_default()))).then_some((x, y))
 }
 
+/// How an action by a ref reaches its control: by a point of the screen first, the X11 way, where AT-SPI's boxes are
+/// the screen's (a control's first action only where no point lands on it); or by what AT-SPI itself does first, the
+/// Wayland way, where the boxes are each window's own (an action of a click's name, the focus), and a point only where
+/// the window's place on the screen is known (`placed`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    Points,
+    Named { placed: bool },
+}
+
+/// The names of the actions that do what a plain click does, the first a control has run (GTK's click, Firefox's and
+/// Chromium's press, a link's jump, a box's check or toggle, an option's select, a list's open, Chromium's default).
+/// A control's first action is not taken for one blindly: GTK 4.14 gives a label clipboard.copy first.
+pub const CLICKS: [&str; 10] = ["click", "press", "jump", "check", "uncheck", "toggle", "select", "open", "activate",
+                                "doDefault"];
+
+/// The names of the actions that open a control's menu, as a right click does (Chromium's, GTK's).
+pub const MENUS: [&str; 3] = ["showContextMenu", "menu.popup", "menu"];
+
+/// Run the first of a control's actions named in `names`, in their order; whether one ran.
+fn named<A: Atspi>(bus: &A, n: &Node, names: &[&str]) -> bool {
+    let Ok(all) = bus.actions(n) else { return false };
+    names.iter().find_map(|want| all.iter().position(|a| a == want))
+        .is_some_and(|i| bus.act(n, i as i32).unwrap_or(false))
+}
+
+/// Whether a control is a field one types in: its state says so, or its role is a field's.
+fn field<A: Atspi>(bus: &A, n: &Node) -> bool {
+    bus.states(n).is_ok_and(|s| s & EDITABLE != 0)
+        || bus.role(n).is_ok_and(|r| matches!(r.as_str(), "entry" | "text" | "password text"))
+}
+
 /// What an action that names a ref of the list (its target) comes to, the control found again by its ref (stale where
-/// the last readings did not give it): a click lands on the middle of what shows of it, or, for a left single click
-/// that cannot land there, runs its first action; press runs that action (or clicks it); select has what holds it
-/// select it (or presses it); set_value sets its text or its value; type gives it the focus (or clicks it) for the
-/// typing to go there.
+/// the last readings did not give it), reached the `way` this desktop reaches controls: a click lands on the middle of
+/// what shows of it, or runs its action; press runs that action (or clicks it); select has what holds it select it (or
+/// presses it); set_value sets its text or its value; type gives it the focus (or clicks it) for the typing to go there.
 fn act<A: Atspi>(
     bus: &A,
     n: &Node,
     a: &Action,
     screen: (f64, f64),
     clear: Clear,
+    way: Way,
 ) -> std::result::Result<Acted, Error> {
-    let first = || bus.actions(n).map_or(false, |all| !all.is_empty()) && bus.act(n, 0).unwrap_or(false);
-    let land = |why: &str| match landing(bus, n, screen, clear) {
+    let first = || match way {
+        Way::Points => bus.actions(n).map_or(false, |all| !all.is_empty()) && bus.act(n, 0).unwrap_or(false),
+        Way::Named { .. } => named(bus, n, &CLICKS),
+    };
+    let point = || match way {
+        Way::Named { placed: false } => None,
+        _ => landing(bus, n, screen, clear),
+    };
+    let unplaced = matches!(way, Way::Named { placed: false });
+    let land = |why: &str| match point() {
         Some((x, y)) => Ok(Acted::At(x, y)),
+        None if unplaced => unable(format!("{} cannot be reached: {why}, and where its window is is not known", a.target)),
         None => unable(format!("{} cannot be clicked: {why}", a.target)),
     };
     match a.kind.as_str() {
         "click" => {
-            let plain = a.string("button").map_or(true, |b| b.is_empty() || b == "left") && a.int("count").unwrap_or(1) == 1;
-            match landing(bus, n, screen, clear) {
+            let left = a.string("button").map_or(true, |b| b.is_empty() || b == "left");
+            let once = a.int("count").unwrap_or(1) == 1;
+            if let Way::Named { .. } = way {
+                // a field takes the focus, never its action (a field's "activate" is its Enter)
+                let typed_in = field(bus, n);
+                if left && once && if typed_in { bus.focus(n).unwrap_or(false) } else { first() } {
+                    return Ok(Acted::Done);
+                }
+                if a.string("button").as_deref() == Some("right") && once && named(bus, n, &MENUS) {
+                    return Ok(Acted::Done);
+                }
+                if left && once && !typed_in {
+                    if let (Some(h), Ok(i)) = (bus.parent(n).ok().filter(real), bus.index(n)) {
+                        if bus.select(&h, i).unwrap_or(false) {
+                            return Ok(Acted::Done);
+                        }
+                    }
+                }
+                return land("it has no action to click it by");
+            }
+            match point() {
                 Some((x, y)) => Ok(Acted::At(x, y)),
-                None if plain && first() => Ok(Acted::Done),
+                None if left && once && first() => Ok(Acted::Done),
                 None => land("something lies over it, or it does not show"),
             }
         }
@@ -692,9 +926,63 @@ pub struct Access {
     conn: Mutex<Option<Connection>>,
     refs: Refs<Node>,
     front: Mutex<Option<(String, Node, Node)>>,  // the last reading's window: its title, its app, it
+    coords: u32,                                 // the coordinates boxes are asked in: SCREEN, or WINDOW
+    placed: Mutex<Option<(Node, Placing)>>,      // Wayland: the last listed window, and how its coordinates are placed
 }
 
 impl Access {
+    /// AT-SPI as Wayland has it: boxes in each window's own coordinates, moved onto the screen where the window's
+    /// place is known (stage).
+    pub fn windowed() -> Access {
+        Access { coords: WINDOW, ..Access::default() }
+    }
+
+    /// What `f` makes of the accessibility bus; None where there is none (its connection made again next time).
+    pub fn with_bus<T>(&self, f: impl FnOnce(&Dbus) -> Option<T>) -> Option<T> {
+        let mut conn = self.conn.lock().unwrap();
+        if conn.is_none() {
+            *conn = bus().ok()
+        }
+        let made = f(&Dbus(conn.as_ref()?, self.coords));
+        if made.is_none() {
+            *conn = None
+        }
+        made
+    }
+
+    /// Every window the applications show (tops), read for no longer than `budget`.
+    pub fn tops(&self, budget: Duration) -> Vec<Top> {
+        let until = Instant::now() + budget;
+        self.with_bus(|bus| Some(tops(bus, until))).unwrap_or_default()
+    }
+
+    /// GET /elements' list of one window (Wayland's: the active one), its boxes moved by `by` onto the screen where its
+    /// place is known; each control with its ref, held across readings (controls::Refs).
+    pub fn elements_in(&self, top: &Top, by: Option<Placing>, screen: (f64, f64), clear: Clear) -> (Vec<Value>, bool) {
+        let until = Instant::now() + controls::elements_budget(std::env::consts::OS);
+        *self.placed.lock().unwrap() = by.map(|b| (top.window.clone(), b));
+        let read = self.with_bus(|bus| {
+            let shifted = Shifted { bus, by: by.unwrap_or_default() };
+            window_list(&shifted, (&top.app, &top.window, &top.title), screen, clear, until).ok()
+        });
+        read.map_or((Vec::new(), false), |r| self.keep(r))
+    }
+
+    /// What an action by a ref comes to on Wayland (act, Way::Named): a point of the screen only where the control's
+    /// window is the one last listed with its place known.
+    pub fn act_in(&self, a: &Action, screen: (f64, f64), clear: Clear) -> std::result::Result<Acted, Error> {
+        let Some(n) = self.refs.node(&a.target) else {
+            return stale(&a.target);
+        };
+        let placed = self.placed.lock().unwrap().clone();
+        let acted = self.with_bus(|bus| {
+            let by = placed.as_ref().filter(|(w, _)| top(bus, &n).as_ref() == Some(w)).map(|(_, b)| *b);
+            let shifted = Shifted { bus, by: by.unwrap_or_default() };
+            Some(act(&shifted, &n, a, screen, clear, Way::Named { placed: by.is_some() }))
+        });
+        acted.unwrap_or_else(|| unable("no accessibility bus to reach the control by"))
+    }
+
     /// GET /element's answer at (x, y) in the window of that title, or with `near`, GET /near's.
     pub fn read(&self, x: i32, y: i32, title: &str, near: Option<Near>) -> Value {
         let start = Instant::now();
@@ -704,7 +992,7 @@ impl Access {
         }
         let mut partial = false;
         let result = conn.as_ref().and_then(|c| {
-            let bus = Dbus(c);
+            let bus = Dbus(c, SCREEN);
             match &near {
                 Some(ask) => nearby(&bus, x, y, title, ask, start)
                     .map(|(items, cut)| {
@@ -737,7 +1025,7 @@ impl Access {
         let Some(c) = conn.as_ref() else {
             return (Vec::new(), false);
         };
-        match listed(&Dbus(c), at, screen, clear, until, &self.front) {
+        match listed(&Dbus(c, SCREEN), at, screen, clear, until, &self.front) {
             Ok(read) => self.keep(read),
             Err(_) => {
                 *conn = None;
@@ -767,6 +1055,6 @@ impl Access {
         let Some(c) = conn.as_ref() else {
             return unable("no accessibility bus to reach the control by");
         };
-        act(&Dbus(c), &n, a, screen, clear)
+        act(&Dbus(c, SCREEN), &n, a, screen, clear, Way::Points)
     }
 }

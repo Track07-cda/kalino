@@ -1,4 +1,5 @@
-<!-- The first start, step by step (guide.ts): connect a model (a way, then a provider, its fields or its sign-in, then
+<!-- The first start, step by step (guide.ts): how the user is heard (each way as the settings show it: on this
+     computer, picked with a click, or an API with its fields), connect a model (a way, then a provider, its fields or its sign-in, then
      use it), the permissions the app still lacks (each with what it is for, and the page of System Settings that gives
      it), the voice models coming down (how far, or why they did not come and trying again), and then the conversation.
      A step moves on by itself once the core or the app says what it needs is there; Later, on every step, goes straight
@@ -7,7 +8,7 @@
   import type * as P from "./gen/protocol";
   import { send, tr } from "./host";
   import { TONES } from "./look";
-  import { PERMISSIONS, progress, step, type Transfer } from "./guide";
+  import { laterUse, PERMISSIONS, progress, step, type Transfer } from "./guide";
   import { card } from "./settings";
   import Button from "./Button.svelte";
   import Icon from "./Icon.svelte";
@@ -39,11 +40,37 @@
   function retry() {
     send({ kind: "retry" });
     asked = downloads;
+    const now = downloads;
+    setTimeout(() => {                       // no word of a download since: it may be tried again
+      if (asked === now) {
+        asked = null;
+      }
+    }, 10000);
+  }
+
+  /** Later: the guide closes; a start still waiting for a way of hearing takes this computer's, the default. */
+  function later() {
+    const use = laterUse(status);
+    if (use) {
+      send(use);
+    }
+    onclose();
   }
 </script>
 
 <div class="guide">
-  {#if now === "model"}
+  {#if now === "speech"}
+    <h2>{tr("Speech recognition")}</h2>
+    <div class="list">
+      {#each status?.speech?.providers ?? [] as p (p.id)}
+        <Provider provider={p} inUse={p.id === status?.speech?.use} open={open === p.id}
+                  ontoggle={() => (open = open === p.id ? "" : p.id)}/>
+      {/each}
+    </div>
+    {#if status?.note}
+      <p class="said"><Icon name={TONES[status.tone].icon} color={TONES[status.tone].color} size={14}/><span>{status.note}</span></p>
+    {/if}
+  {:else if now === "model"}
     <h2>{tr("Connect a model")}</h2>
     {#if !status}
       <p class="said"><Icon name="wait" color={TONES.wait.color} size={14}/><span>{card(null)[0].text}</span></p>
@@ -109,7 +136,7 @@
     <div class="actions"><Button primary onclick={onclose}>{tr("Start")}</Button></div>
   {/if}
   {#if now !== "done"}
-    <button class="later" onclick={onclose}>{tr("Later")}</button>
+    <button class="later" onclick={later} disabled={!status}>{tr("Later")}</button>
   {/if}
 </div>
 

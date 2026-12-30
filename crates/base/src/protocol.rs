@@ -4,13 +4,15 @@
 //! holds its default, a number as the int or the float it came as, then "type". The action kinds and the args each
 //! needs are the wire crate's table (crates/wire's action.rs), the one the agents run.
 //!
-//! Conventions: times are session-clock seconds. Geometry is in global screen points with a top-left origin, as the
-//! Accessibility API reports it. Element refs are opaque: an agent that lists GET /elements keeps a control's ref from
-//! one reading to the next (crates/agent's controls::Refs), another only inside the observation that produced it.
+//! Conventions: times are session-clock seconds. Geometry is in the points of the display the observation's picture is
+//! of, from its top left (kalino_wire's display.rs). Element refs are opaque: an agent that lists GET /elements keeps a
+//! control's ref from one reading to the next (crates/agent's controls::Refs), another only inside the observation
+//! that produced it.
 
 use crate::{json, keys, py};
 use kalino_wire::action::{needs, targeted, KINDS};
 use kalino_wire::controls::{secret, INFO_KEYS, SORT_ORDERS};
+use kalino_wire::display::Display;
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -312,6 +314,49 @@ pub struct Observation {
     /// file holding the screen picture this observation saw, "" for none
     #[serde(default)]
     pub image: String,
+    /// the computer's displays, where the agent tells them
+    #[serde(default, skip_serializing_if = "Displays::is_empty")]
+    pub displays: Displays,
+}
+
+/// The computer's displays as a reading found them (kalino_wire's display.rs): all of them in their order, the main one
+/// first (each one's number is its place, from 1); the one the picture is of, and the one holding most of the front
+/// window ("" for none), by their ids.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Displays {
+    #[serde(default, with = "display_list")]
+    pub all: Vec<Display>,
+    #[serde(default)]
+    pub shown: String,
+    #[serde(default)]
+    pub front: String,
+}
+
+impl Displays {
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
+    /// A display's number (from 1) by its id; None for one not listed.
+    pub fn number(&self, id: &str) -> Option<usize> {
+        self.all.iter().position(|d| d.id == id).map(|i| i + 1)
+    }
+}
+
+/// Displays as the wire writes them (Display::json).
+mod display_list {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(list: &[Display], s: S) -> Result<S::Ok, S::Error> {
+        list.iter().map(Display::json).collect::<Vec<Value>>().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Display>, D::Error> {
+        let all = Vec::<Value>::deserialize(d)?;
+        all.iter().map(|v| Display::from_json(v).ok_or_else(|| de::Error::custom(format!("not a display: {v}"))))
+            .collect()
+    }
 }
 
 /// The window that shows at a point of the screen, of `windows` front to back (an observation's): the first whose frame
@@ -460,6 +505,14 @@ pub const NO_TARGET: &str = "click {n} gives neither a point nor a name";
 /// control by its label (UNTIL) and its role in the list's words (ROLE).
 pub const CONTROL: &str = "control";
 pub const REF: &str = "ref";
+
+/// The kinds of act a step is asked about before it runs (judge's safety), and the field of a step the model marks
+/// with the one it does ("" or none for no such act).
+pub const ACT_KINDS: &[&str] = &["send", "delete", "pay"];
+/// The kinds of act a yes may go on for, for the ones like it that follow (several sent or deleted): each payment is
+/// asked about on its own.
+pub const SEVERAL_KINDS: &[&str] = &["send", "delete"];
+pub const EFFECT: &str = "effect";
 pub const UNTIL: &str = "until";
 pub const ROLE: &str = "role";
 
@@ -920,7 +973,7 @@ fn yes() -> bool {
     true
 }
 
-/// Whether the user's words said yes to the step put to them (CheckYes).
+/// Whether the user's words said yes to the step put to them (CheckYes), and to the ones like it that follow too.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct YesChecked {
@@ -928,6 +981,8 @@ pub struct YesChecked {
     pub request: String,
     #[serde(default)]
     pub yes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
     #[serde(default)]
     pub error: String,
 }

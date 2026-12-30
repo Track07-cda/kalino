@@ -3,7 +3,6 @@
 
 use super::access;
 use super::input::{send, MARK};
-use super::screen::scale;
 use crate::app_name::{pick, AppName};
 use crate::lang;
 use crate::named::{self, known, Seen};
@@ -182,7 +181,8 @@ impl Apps {
         self.all(false, 40)
     }
 
-    /// The app windows, front to back, at most `most`: those minimized too with `minimized`.
+    /// The app windows, front to back, at most `most`: those minimized too with `minimized`; never one of this
+    /// process's (Kalino's own).
     fn all(&self, minimized: bool, most: usize) -> Vec<Win> {
         unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
             unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
@@ -192,10 +192,13 @@ impl Apps {
         unsafe {
             let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
         }
+        let me = std::process::id();
         let mut out = Vec::new();
         for h in all {
             unsafe {
-                if !IsWindowVisible(h).as_bool() || (!minimized && IsIconic(h).as_bool()) {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid == me || !IsWindowVisible(h).as_bool() || (!minimized && IsIconic(h).as_bool()) {
                     continue;
                 }
                 let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
@@ -223,21 +226,33 @@ impl Apps {
         out
     }
 
+    /// The windows front to back, their boxes in pixels.
     pub fn list(&self) -> Vec<Value> {
-        let s = scale();
-        let l = |v: i32| (v as f64 / s).round() as i64;
         self.windows().iter().map(|w| json!({"id": id(w.hwnd), "app": w.app, "title": w.title,
-            "x": l(w.rect.left), "y": l(w.rect.top), "w": l(w.rect.right - w.rect.left),
-            "h": l(w.rect.bottom - w.rect.top), "pid": w.pid})).collect()
+            "x": w.rect.left, "y": w.rect.top, "w": w.rect.right - w.rect.left,
+            "h": w.rect.bottom - w.rect.top, "pid": w.pid})).collect()
     }
 
-    /// The focused window's id ("" when none) and its app's name.
+    /// The box of the window in front, in pixels, where it is not one of this process's (Kalino's window) and is not
+    /// minimized; else the frontmost window listed.
+    pub fn front(&self) -> Option<[f64; 4]> {
+        let h = unsafe { GetForegroundWindow() };
+        let shown = (!h.is_invalid()).then(|| self.describe(h)).filter(|w| w.pid != std::process::id() && !w.minimized);
+        let w = shown.or_else(|| self.windows().into_iter().next())?;
+        let r = w.rect;
+        Some([r.left.into(), r.top.into(), (r.right - r.left).into(), (r.bottom - r.top).into()])
+    }
+
+    /// The focused window's id and its app's name; none where that is one of this process's (Kalino's window).
     pub fn focus(&self) -> (String, String) {
         let h = unsafe { GetForegroundWindow() };
         if h.is_invalid() {
             return (String::new(), String::new());
         }
         let w = self.describe(h);
+        if w.pid == std::process::id() {
+            return (String::new(), String::new());
+        }
         (id(h), w.app)
     }
 

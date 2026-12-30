@@ -7,11 +7,16 @@ public enum HostEvent: String, CaseIterable {
     case quit                                 // quit Kalino
     case hide                                 // hide the window (its close button)
     case minimize                             // minimize it to the Dock
-    case layout                               // show it docked at the side ("as": "panel") or large ("window")
+    case layout                               // show it docked at the side ("as": "panel"), large ("window") or
+                                              // tucked into the island ("island")
     case permissions                          // open where a permission is given ("open": its key)
     case listen                               // start or stop hearing the user ("on")
     case drag                                 // move the window with the pointer, from a press on its head
+    case unfold                               // from the island: show the window again
+    case fit                                  // from the island: its size ("width", "height")
     case folder                               // choose a folder setting's folder ("name") in the system's chooser
+    case shortcut                             // take the next key pressed as the shortcut to be heard by
+    case key                                  // a key pressed in the window ("code", "down")
 }
 
 /// What the core shows (protocol/schema.json, show), each message named by the one key it has: a state has "state",
@@ -48,6 +53,18 @@ public enum Setting {
     /// The event that has the core keep a setting at `value` (protocol/schema.json, configure).
     public static func configure(_ name: String, _ value: Any) -> [String: Any] {
         ["kind": "configure", "name": name, "value": value]
+    }
+}
+
+/// Kalino's update as a providers message names it (protocol/schema.json, status's update).
+public enum Update {
+    /// The later version the message names, which the menu's item updates to: empty where it names none; nil for a
+    /// message that is no providers message.
+    public static func newer(_ message: [String: Any]) -> String? {
+        guard let status = message[Shown.providers.rawValue] as? [String: Any] else {
+            return nil
+        }
+        return (status["update"] as? [String: Any])?["version"] as? String ?? ""
     }
 }
 
@@ -209,6 +226,7 @@ public struct ShowLog {
         }
         if var said = message["host"] as? [String: Any] {
             let view = said.removeValue(forKey: "view")
+            said.removeValue(forKey: "over")         // where the pointer is now: no state a page loading again is given
             if !said.isEmpty, let kept = Bridge.json(["host": standing.merging(said) { _, new in new }]) {
                 standing.merge(said) { _, new in new }
                 put(Entry(slot: "host", text: kept), inPlace: true)

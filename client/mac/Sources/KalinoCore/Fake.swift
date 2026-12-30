@@ -1,13 +1,17 @@
 import Foundation
 
 /// A stand-in desktop for tests and for `kalino-agent --fake`: a 640 by 400 screen that answers actions the way an
-/// app would, a little later and in two redraws (a click draws a square where it landed, typing draws a line of
-/// text, a key draws a mark in the corner), two windows, and a microphone playing a tone. It lets the host's side
-/// (crates/desktop/src/agent.rs) be tested against the real agent without a Mac.
+/// app would, a little later and in two redraws (a click draws a square where it landed, typing a line of text
+/// echoed at once, a key a mark in the corner), two windows, and a microphone playing a tone. It lets the host's side
+/// (crates/desktop/src/agent.rs) be tested against the real agent without a Mac. It is one display, its screen; a
+/// test may give it more (screens), each shown as a plain grey picture of its own, and move its windows onto one
+/// (shift).
 public final class FakeDesktop: Desktop {
     public let redraws: Redraws? = Redraws()
     public let width = 640, height = 400
     public var delay = 0.03                       // how long an app takes to redraw after an action
+    public var listing = 0.0                      // how long its controls take to read (an app slow to answer)
+    public private(set) var lists = 0             // how many readings of its controls began
     private let lock = NSLock()
     private var pixels: [UInt8]
     private var focused = 1
@@ -15,20 +19,59 @@ public final class FakeDesktop: Desktop {
     private var caret = 0
     public private(set) var performed: [Action] = []
     public private(set) var shown: [[String: Any]] = []
-    private let queue = DispatchQueue(label: "fake.redraws")
+    public private(set) var island: (x: Double, y: Double)?     // where move_island put its top middle
+    /// Its displays, the first its screen.
+    public var screens = [FakeDesktop.screen]
+    /// How far its windows are from where they start.
+    public var shift = (x: 0, y: 0)
+    public var pointerAt: CGPoint?
+
+    /// The stand-in's one display: its screen, at the desktop's top left.
+    public static let screen = Display(id: "1", x: 0, y: 0, w: 640, h: 400, main: true)
 
     public init() {
         pixels = [UInt8](repeating: 40, count: 640 * 400 * 4)
     }
 
+    public func displays() -> [Display] {
+        lock.withLock { screens }
+    }
+
+    public func moveIsland(to top: (x: Double, y: Double)) -> Bool {
+        lock.withLock { island = top }
+        return true
+    }
+
+    /// The focused window's box (its windows have no agent's own among them).
+    public func front() -> CGRect? {
+        windows().first.map { w in
+            CGRect(x: w["x"] as? Int ?? 0, y: w["y"] as? Int ?? 0, width: w["w"] as? Int ?? 0,
+                   height: w["h"] as? Int ?? 0)
+        }
+    }
+
+    public func pointer() -> CGPoint? {
+        lock.withLock { pointerAt }
+    }
+
+    /// Its screen now, as a test takes it.
     public func grab() throws -> Frame {
+        try grab(FakeDesktop.screen)
+    }
+
+    public func grab(_ on: Display) throws -> Frame {
         lock.lock()
         defer { lock.unlock() }
+        if on.id != screens.first?.id {
+            let w = Int(on.w / on.unit * on.scale), h = Int(on.h / on.unit * on.scale)
+            return Frame(width: w, height: h, pixels: [UInt8](repeating: 90, count: w * h * 4))
+        }
         return Frame(width: width, height: height, pixels: pixels)
     }
 
-    /// A box of one grey drawn by "the app": now, or after `delay` and again a moment later, each a redraw.
-    func draw(x: Int, y: Int, w: Int, h: Int, grey: UInt8, later: Bool = true) {
+    /// A box of one grey drawn by "the app": now, or after `delay` and again a moment later, or `echoed` (typed text)
+    /// now and again `delay` later; each a redraw.
+    func draw(x: Int, y: Int, w: Int, h: Int, grey: UInt8, later: Bool = true, echoed: Bool = false) {
         let paint = { [self] in
             lock.lock()
             for row in 0..<height where y..<y + h ~= row {
@@ -43,16 +86,21 @@ public final class FakeDesktop: Desktop {
             lock.unlock()
             redraws?.note(box: Region(x, y, x + w, y + h))
         }
+        if !later || echoed {
+            paint()                              // at once: a thread let run late would miss the look
+        }
         guard later else {
-            paint()
             return
         }
-        queue.asyncAfter(deadline: .now() + delay) {
-            paint()
+        let (wait, times) = (delay, echoed ? 1 : 2)
+        let app = Thread {                       // not a dispatch queue, whose work can start seconds late
+            for _ in 0..<times {
+                Thread.sleep(forTimeInterval: wait)
+                paint()
+            }
         }
-        queue.asyncAfter(deadline: .now() + delay * 2) {
-            paint()
-        }
+        app.qualityOfService = .userInteractive
+        app.start()
     }
 
     public var during: ((Action) -> Void)?        // what happens meanwhile, as each action runs (tests)
@@ -73,7 +121,7 @@ public final class FakeDesktop: Desktop {
             draw(x: x - 24, y: y - 24, w: 48, h: 48, grey: 250)
         case "type":
             let n = (a.string("text") ?? "").count
-            draw(x: 20 + caret * 8, y: 300, w: n * 8, h: 16, grey: 200)
+            draw(x: 20 + caret * 8, y: 300, w: n * 8, h: 16, grey: 200, echoed: true)
             caret += n
         case "keys":
             if Keys.combo(a.string("combo") ?? "").keys != ["escape"] {
@@ -100,8 +148,9 @@ public final class FakeDesktop: Desktop {
         }
     }
 
-    public func composed(_ frame: Frame, width: Int) throws -> Frame {
-        shrunk(frame, width: width)
+    public func composed(_ frame: Frame, on: Display, width: Int) throws -> Frame {
+        let logical = max(Int(on.size.width), 1)
+        return shrunk(frame, width: width > 0 && width < logical ? width : logical)
     }
 
     public func encode(_ picture: Frame, as format: PictureFormat) throws -> [UInt8] {
@@ -110,11 +159,12 @@ public final class FakeDesktop: Desktop {
 
     public func windows() -> [[String: Any]] {
         lock.lock()
-        let f = focused
+        let (f, dx, dy) = (focused, shift.x, shift.y)
         lock.unlock()
         let all: [[String: Any]] = [
-            ["id": "0x00000001", "app": "Finder", "title": "Downloads", "x": 20, "y": 40, "w": 400, "h": 300, "pid": 101],
-            ["id": "0x00000002", "app": "Preview", "title": "a.pdf", "x": 200, "y": 60, "w": 400, "h": 300,
+            ["id": "0x00000001", "app": "Finder", "title": "Downloads", "x": 20 + dx, "y": 40 + dy, "w": 400, "h": 300,
+             "pid": 101],
+            ["id": "0x00000002", "app": "Preview", "title": "a.pdf", "x": 200 + dx, "y": 60 + dy, "w": 400, "h": 300,
              "pid": 102],
         ]
         let id = String(format: "0x%08x", f)
@@ -132,7 +182,9 @@ public final class FakeDesktop: Desktop {
                                               "frame": ["x": 300, "y": 200, "w": 40, "h": 20]]]
 
     /// Read as a Mac reads them (Controls.read), from the stand-in tree near reads too, each named by its ref.
-    public func elements() -> [String: Any] {
+    public func elements(on: Display) -> [String: Any] {
+        lock.withLock { lists += 1 }
+        Thread.sleep(forTimeInterval: listing)
         let screen = CGRect(x: 0, y: 0, width: width, height: height)
         return Controls.answer(Controls.read(roots: [-1], screen: screen, start: monotonic()) { standIn($0) },
                                refs: named)
@@ -148,7 +200,7 @@ public final class FakeDesktop: Desktop {
     }
 
     /// Read as a Mac reads it (Nearby.read), from the stand-in tree.
-    public func near(_ ask: NearAsk) -> Nearby {
+    public func near(_ ask: NearAsk, on: Display) -> Nearby {
         let start = monotonic()
         let screen = CGRect(x: 0, y: 0, width: width, height: height)
         guard let area = ask.area(on: screen) else {
@@ -183,16 +235,12 @@ public final class FakeDesktop: Desktop {
         return (Double(x), Double(y), Double(x + w), Double(y + h))
     }
 
-    public func screen() -> (width: Double, height: Double, scale: Double) {
-        (Double(width), Double(height), 1)
-    }
-
     public func health() -> [String: Any] {
         ["fake": true, "permissions": ["screen": true, "accessibility": true, "input": true, "microphone": true],
          "missing": [String](), "mic": true]
     }
 
-    public func show(_ what: [String: Any]) {
+    public func show(_ what: [String: Any], on: Display) {
         lock.lock()
         shown.append(what)
         lock.unlock()

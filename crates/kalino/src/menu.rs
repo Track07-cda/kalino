@@ -3,23 +3,27 @@
 //! types there read from its inbox and kept as kalino login keeps it, the ChatGPT sign-in done through it, and the run
 //! handed a new planner when another model is picked, there or by kalino login in another terminal. A secret never goes
 //! back to the menu: it shows only whether one is set. The menu updates Kalino too, as kalino update does (update):
-//! picked, a newer version is put in place and the session starts again with it. The agent's window, whose events come
-//! by the same inbox, has the run take what the user types there as a line typed in its terminal ("say"), and begins a
-//! new conversation ("new"). Kalino's other settings (config) go to the window and the agent as they stand (the config
-//! message) and are set there ("configure"), or by kalino config in another terminal, which the menu follows: the run
-//! thinks as deep and as fast as they say from its next request on.
+//! picked, a newer version is put in place and the session starts again with it; and once a day, at the first start
+//! that day, it looks at the releases by itself (update's daily, while the setting check_updates is on), a later
+//! version it saw named in its item. The agent's window, whose events come by the same inbox, has the run take what
+//! the user types there as a line typed in its terminal ("say"), and begins a new conversation ("new"). Kalino's other
+//! settings (config) go to the window and the agent as they stand (the config message) and are set there ("configure"),
+//! or by kalino config in another terminal, which the menu follows: the run thinks as deep and as fast as they say
+//! from its next request on.
 
 use crate::choose::{self, plan_models};
 use crate::update::{self, Updated};
-use crate::providers::{all_settings, capped, catalog, defined, gaps, keep, layered, listed, name, offered, read_secret, saved,
-                       priced_by_user, signed_in, use_of, value, wrong, Cfg, Provider, SettingsError, GROUPS, PAID, PRICES};
+use crate::providers::{all_settings, capped, catalog, defined, gaps, hearing_of, is_speech, keep, layered, listed, name,
+                       offered, read_secret, saved, priced_by_user, sent_to, signed_in, use_of, value, wrong, Cfg,
+                       Provider,
+                       SettingsError, GROUPS, LOCAL, PAID, PRICES, SPEECH};
 use kalino_base::exceptions::Exception;
 use kalino_base::lang::tr;
-use kalino_base::lexicon::{model_now_line, sign_in_failed_line, unpriced_line};
+use kalino_base::lexicon::{model_now_line, sign_in_failed_line};
 use kalino_base::places;
 use kalino_desktop::drive::Desktop;
 use kalino_models::chatgpt::{self, SignIn};
-use kalino_models::spend::{cap_of, keep_prices, Ledger};
+use kalino_models::spend::{cap_of, keep_prices, unpriced_line, Ledger};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +32,7 @@ use std::time::Duration;
 
 /// What the window shows of something that went wrong.
 fn wrong_line(error: &str) -> String {
-    tr("Something went wrong: {error}", &[("error", error)])
+    tr("An error occurred: {error}", &[("error", error)])
 }
 
 /// Providers whose models the menu lists to pick from.
@@ -49,13 +53,22 @@ pub type List = Box<dyn Fn(&str, &Cfg) -> Option<(Vec<String>, bool)> + Send>;
 pub type Say = Box<dyn Fn(&str) + Send>;
 /// What takes the words the user typed in the agent's window: the run's, as a line typed in its terminal.
 pub type Typing = Box<dyn Fn(&str) + Send>;
-/// What fetches the voice models again once their download failed, as the window asks ("retry"), the download shown
-/// as it goes; why they did not come.
-pub type Retry = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// The way of hearing the user picked last: a load behind keeps this computer's only while that is still the pick.
+static HEARING_PICKED: Mutex<String> = Mutex::new(String::new());
+/// What fetches the voice models again (the turns' alone where told so), as the window asks once their download
+/// failed ("retry") or this computer's recognition is picked, the download shown as it goes; why they did not come.
+pub type Retry = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+/// What tries a way of hearing with what the settings file keeps for it (try_hearing): why not where it does not work.
+pub type Tried = Arc<dyn Fn(&str, &Path) -> Result<(), String> + Send + Sync>;
 
-/// What the run is told of a setting it plans by, changed while it runs (effort, fast): its name and new value; the
-/// planners made from then on are made with it.
-pub type Tune = Box<dyn Fn(&str, &Value) + Send>;
+/// What asks the releases for the newest version for this system (update::newest_here; a test's own stands in); why
+/// not.
+pub type Ask = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+/// What the run is told of a setting it plans by, changed while it runs (effort, fast, steps): its name and new value;
+/// the planners made from then on are made with it. Whether the planner it plans with now took it as it is, its
+/// conversation kept (Planner::tune); where it did not, one made anew with it is handed to the run.
+pub type Tune = Box<dyn Fn(&str, &Value) -> bool + Send>;
 
 /// The run a menu makes planners for and hands them to.
 struct Run<P> {
@@ -128,14 +141,23 @@ pub struct Providers<P> {
     pub tone: String,
     /// the provider in use, as the settings file had it last
     pub known: (String, Cfg),
-    /// a later version than this one, once an update found one it could not put in place (empty before), and whether
-    /// Kalino is being updated
+    /// a later version than this one, once the daily look saw one or an update found one it could not put in place
+    /// (empty before), and whether Kalino is being updated
     pub newer: String,
     pub updating: bool,
+    /// what asks the releases for the newest version, the file the daily look keeps what it saw in, whether it is
+    /// looking now, and whether check_updates was turned on since it last looked
+    ask: Ask,
+    pub looked_file: PathBuf,
+    looking: bool,
+    look_again: bool,
     signin: Option<Box<dyn Pending>>,
     plan: Plan,
     desk: Option<Arc<dyn Desktop>>,
     none: Option<P>,
+    left_model: bool,                            // the model in use signed out of here, for catch_up to go over
+    heard_as: String,                            // the way of hearing in the settings file as the menu last showed it
+    tried: Tried,
     run: Option<Run<P>>,
     list: List,
     say: Say,
@@ -198,11 +220,18 @@ impl<P> Providers<P> {
                                    given: Map::new(), choices: Map::new(), email: String::new(), note: String::new(),
                                    tone: String::new(), known: (String::new(), Cfg::new()), newer: String::new(),
                                    updating: false, signin: None, plan: Plan::default(), desk: None, none: None,
-                                   run: None, list, say, typing: None, typed: Vec::new(), escapes: None,
+                                   left_model: false, heard_as: hearing_of(store).unwrap_or_default(),
+                                   tried: Arc::new(|kind: &str, store: &Path| {
+                                       crate::hearing::recognizer_of(kind, store, crate::hearing::TRIED_WAITS)
+                                           .and_then(|r| kalino_models::speech::tried(&r))
+                                   }), run: None, list,
+                                   say, typing: None, typed: Vec::new(), escapes: None,
                                    retry: None, retrying: false, reading: false,
                                    config_file: crate::config::config_file(), config_seen: Map::new(),
-                                   os: std::env::consts::OS, tune: None };
+                                   os: std::env::consts::OS, tune: None, ask: Arc::new(update::newest_here),
+                                   looked_file: update::looked_file(), looking: false, look_again: false };
         menu.config_seen = crate::config::kept_in(&menu.config_file);
+        crate::config::hear_as(&menu.config_seen, menu.os);
         menu.known = menu.kept();
         Ok(menu)
     }
@@ -220,8 +249,8 @@ impl<P> Providers<P> {
         self.tell_unpriced(kind);
     }
 
-    /// Where `kind` is a paid API whose model Kalino has no prices for, the user is told its spending is counted at the
-    /// highest prices, which the prices they give in its fields take over from.
+    /// Where `kind` is a paid API whose model Kalino has no prices for, the user is told whose prices its spending is
+    /// counted at (spend's stand_in), which the prices they give in its fields take over from.
     fn tell_unpriced(&mut self, kind: &str) {
         let model = self.value(kind, "model").unwrap_or_default();
         if !priced_by_user(kind, &model).is_empty() {
@@ -277,7 +306,19 @@ impl<P> Providers<P> {
         self
     }
 
+    /// The releases asked for the newest version by `ask`, in place of the installer.
+    pub fn asking(mut self, ask: Ask) -> Providers<P> {
+        self.ask = ask;
+        self
+    }
+
     /// The voice models fetched again by `retry`, when the window asks once their download failed.
+    /// Ways of hearing tried with `tried` in place of their own servers.
+    pub fn tries(mut self, tried: Tried) -> Providers<P> {
+        self.tried = tried;
+        self
+    }
+
     pub fn retry(mut self, retry: Retry) -> Providers<P> {
         self.retry = Some(retry);
         self
@@ -330,55 +371,69 @@ impl<P> Providers<P> {
         let (using, cat) = (self.using(), self.catalog()?);
         let mut groups = Vec::new();
         for g in GROUPS {
-            let mut listed = Vec::new();
-            for (kind, b) in cat.iter().filter(|(_, b)| b.group == g) {
-                let missing = self.missing(kind)?;
-                let model = self.value(kind, "model")?;
-                let mut fields = Vec::new();
-                for f in b.fields.iter().chain(priced_by_user(kind, &model)) {
-                    let mut d = Map::from_iter([("name".to_string(), json!(f.name)), ("title".to_string(), json!(tr(f.title, &[]))),
-                                                ("missing".to_string(), json!(missing.iter().any(|m| m == f.name)))]);
-                    if f.secret {
-                        d.insert("secret".into(), json!(true));
-                        d.insert("set".into(), json!(!self.value(kind, f.name)?.is_empty()));
-                    } else {
-                        d.insert("value".into(), json!(self.value(kind, f.name)?));
-                        let choices = self.choices_of(kind);
-                        if f.name == "model" && !choices.is_empty() {
-                            d.insert("choices".into(), json!(choices));
-                        }
-                    }
-                    fields.push(Value::Object(d));
-                }
-                let detail = if kind == "chatgpt" && !self.email.is_empty() {
-                    choose::signed_in_line(&self.email)
-                } else if missing.iter().any(|m| m == "login") {
-                    tr("Not signed in", &[])
-                } else if !missing.is_empty() {
-                    self.needs(kind, &missing)?
-                } else if capped(kind, &self.store)? {
-                    self.spent(kind)?
-                } else {
-                    String::new()
-                };
-                let mut one = Map::from_iter([("id".to_string(), json!(kind)), ("title".to_string(), json!(tr(&b.title, &[]))),
-                                              ("detail".to_string(), json!(detail)), ("ready".to_string(), json!(missing.is_empty())),
-                                              ("needs".to_string(), json!(missing))]);
-                if !b.login.is_empty() {
-                    one.insert("login".into(), json!(tr(b.login, &[])));
-                }
-                one.insert("fields".into(), Value::Array(fields));
-                listed.push(Value::Object(one));
-            }
+            let listed = cat.iter().filter(|(_, b)| b.group == g).map(|(kind, b)| self.entry(kind, b))
+                .collect::<Result<Vec<_>, _>>()?;
             groups.push(json!({"title": tr(g, &[]), "providers": listed}));
         }
+        let speech = cat.iter().filter(|(_, b)| b.group == SPEECH).map(|(kind, b)| self.entry(kind, b))
+            .collect::<Result<Vec<_>, _>>()?;
         let said = if cat.iter().any(|(k, _)| *k == using) { name(&using, &self.config(&using)?, &self.store)? }
                    else { tr("not selected", &[]) };
         let account = json!({"signed_in": signed_in(&self.plan_store), "email": self.email,
                              "waiting": self.signin.is_some()});
         Ok(json!({"use": using, "name": said, "note": self.note, "tone": self.tone, "account": account,
                   "models": self.models(&using)?, "groups": groups,
+                  "speech": {"use": hearing_of(&self.store)?, "providers": speech},
                   "update": {"version": self.newer, "busy": self.updating}}))
+    }
+
+    /// A provider as the menu shows it, a model's or a way of hearing: its name, what it still needs (or its sign-in, or
+    /// what it spent), and its fields, a secret only as whether it is set.
+    fn entry(&self, kind: &str, b: &Provider) -> Result<Value, SettingsError> {
+        let missing = self.missing(kind)?;
+        let model = self.value(kind, "model")?;
+        let mut fields = Vec::new();
+        for f in b.fields.iter().chain(priced_by_user(kind, &model)) {
+            let mut d = Map::from_iter([("name".to_string(), json!(f.name)), ("title".to_string(), json!(tr(f.title, &[]))),
+                                        ("missing".to_string(), json!(missing.iter().any(|m| m == f.name)))]);
+            if f.secret {
+                d.insert("secret".into(), json!(true));
+                d.insert("set".into(), json!(!self.value(kind, f.name)?.is_empty()));
+            } else {
+                d.insert("value".into(), json!(self.value(kind, f.name)?));
+                let choices = self.choices_of(kind);
+                if f.name == "model" && !choices.is_empty() {
+                    d.insert("choices".into(), json!(choices));
+                }
+            }
+            fields.push(Value::Object(d));
+        }
+        let detail = if kind == "chatgpt" && !self.email.is_empty() {
+            choose::signed_in_line(&self.email)
+        } else if missing.iter().any(|m| m == "login") {
+            tr("Not signed in", &[])
+        } else if !missing.is_empty() {
+            let said: Vec<String> = [sent_to(kind), self.needs(kind, &missing)?].into_iter().filter(|s| !s.is_empty())
+                .collect();
+            kalino_base::lang::listed(&said)
+        } else if !sent_to(kind).is_empty() {
+            sent_to(kind)
+        } else if capped(kind, &self.store)? {
+            self.spent(kind)?
+        } else {
+            String::new()
+        };
+        let mut one = Map::from_iter([("id".to_string(), json!(kind)), ("title".to_string(), json!(tr(&b.title, &[]))),
+                                      ("detail".to_string(), json!(detail)), ("ready".to_string(), json!(missing.is_empty())),
+                                      ("needs".to_string(), json!(missing))]);
+        if !b.login.is_empty() {
+            one.insert("login".into(), json!(tr(b.login, &[])));
+        }
+        if is_speech(kind) && kind != LOCAL {
+            one.insert("checks".into(), json!(true));      // tried with what it keeps (try_hearing)
+        }
+        one.insert("fields".into(), Value::Array(fields));
+        Ok(Value::Object(one))
     }
 
     /// What the menu offers to pick a model from: the models of the provider in use (its list, or the one it is set
@@ -478,11 +533,36 @@ impl<P> Providers<P> {
         }
         if what == "login" {
             self.login();
+        } else if what == "check" {
+            self.try_hearing(&kind, false)?;
+        } else if what == "logout" {
+            self.sign_out()?;
         } else if matches!(what, "set" | "use") {
+            // the way of hearing in use, changed: what it had is put back where the change does not work
+            let before = if is_speech(&kind) && kind != LOCAL && kind == hearing_of(&self.store)? {
+                Some(saved(&kind, &self.store)?)
+            } else {
+                None
+            };
             let refused = self.set(&kind, &object(e.get("set")))?;
+            let use_it = what == "use" || e.get("use").is_some_and(kalino_base::py::truthy);
             if !refused.is_empty() {
                 self.post(&refused, "error");
-            } else if what == "use" || kind == self.using() || e.get("use").is_some_and(kalino_base::py::truthy) {
+            } else if is_speech(&kind) {
+                if use_it || kind == hearing_of(&self.store)? {
+                    if !self.hear_with(&kind)? {        // a speech API tried first (try_hearing)
+                        if let Some(before) = before {
+                            self.put_back(&kind, &before)?;
+                        }
+                    }
+                } else {
+                    if !object(e.get("set")).is_empty() && self.missing(&kind)?.is_empty() {
+                        self.try_hearing(&kind, false)?;   // a key or address kept, nothing wanting: tried
+                        return Ok(());
+                    }
+                    self.post("", "");
+                }
+            } else if use_it || kind == self.using() {
                 self.use_provider(&kind, "")?;
             } else {
                 self.post("", "");
@@ -509,7 +589,10 @@ impl<P> Providers<P> {
 
     pub fn show_config(&self, refused: Option<(&str, &str)>) {
         let Some(desk) = self.desk.as_ref().filter(|d| d.serves("providers")) else { return };
-        let items = crate::config::items(&self.settings_now(), self.os, &self.using(), refused);
+        let using = self.using();
+        let model = self.value(&using, "model").unwrap_or_default();
+        let one_call = crate::providers::acts_in_one_call(&using, &model, &self.store).unwrap_or(true);
+        let items = crate::config::items(&self.settings_now(), self.os, &using, one_call, refused);
         if let Err(why) = desk.config(&items, kalino_base::lang::current()) {
             (self.say)(&format!("the settings missed an update: {why}"));
         }
@@ -529,16 +612,28 @@ impl<P> Providers<P> {
         }
     }
 
-    /// The settings file as it is now: what the run plans by (effort, fast, steps) and has changed goes to the run, which
-    /// plans with a planner made anew from its next request on; another language is spoken from now on, the menu said
-    /// in it again; then the settings go to the window and the agent.
+    /// The settings file as it is now: the voice heard as it says (hear_as); what the run plans by (effort, fast, steps)
+    /// and has changed goes to the run, whose
+    /// planner takes it as it is, its conversation kept; one that cannot is made anew and plans from the run's next
+    /// request on (until 12-28 every change made a new planner, and the conversation was lost). Another language is
+    /// spoken from now on, the menu said in it again; with check_updates turned off, the later version the daily look
+    /// saw is named no more (turned on, the look is made again: look_again); then the settings go to the window and
+    /// the agent.
     pub fn config_changed(&mut self) -> Result<(), SettingsError> {
         let now = self.settings_now();
+        crate::config::hear_as(&now, self.os);
         let lang = crate::config::item("lang").expect("a setting of config's ITEMS");
         let spoken = crate::config::value_in(&self.config_seen, lang, self.os) != crate::config::value_in(&now, lang, self.os);
         if spoken {
             kalino_base::lang::pick_again();
         }
+        let (looked, looks) = (crate::config::checks_updates(&self.config_seen, self.os),
+                               crate::config::checks_updates(&now, self.os));
+        let unlooked = looked && !looks && !self.updating;
+        if unlooked {
+            self.newer.clear();                // updates only when asked: the version the look saw named no more
+        }
+        self.look_again |= looks && !looked;
         let mut remake = false;
         for name in ["effort", "fast", "steps"] {
             let item = crate::config::item(name).expect("a setting of config's ITEMS");
@@ -546,8 +641,7 @@ impl<P> Providers<P> {
                                  crate::config::value_in(&now, item, self.os));
             if value != then {
                 if let Some(tune) = &self.tune {
-                    tune(name, &value);
-                    remake = true;
+                    remake |= !tune(name, &value);
                 }
             }
         }
@@ -561,12 +655,17 @@ impl<P> Providers<P> {
                 }
             }
         }
-        if spoken {
+        if spoken || unlooked {
             self.show();                       // the menu in the language now, and the settings with it
         } else {
             self.show_config(None);
         }
         Ok(())
+    }
+
+    /// Whether the releases are looked at once a day by themselves, as the settings stand (check_updates).
+    fn looks(&self) -> bool {
+        crate::config::checks_updates(&self.settings_now(), self.os)
     }
 
     /// An event from the menu's inbox as its reader takes it: what goes wrong in it is said in the menu too (Python
@@ -576,7 +675,9 @@ impl<P> Providers<P> {
             (self.say)(&why.0);
             self.post(&wrong_line(&format!("{}: {}", Exception::SettingsError, why.0)), "error");
         }
-        self.known = self.kept();                // its own doing: nothing to go over to
+        if !std::mem::take(&mut self.left_model) {
+            self.known = self.kept();            // its own doing: nothing to go over to
+        }
     }
 
     /// Keep what the user typed; what was refused, in words (empty when nothing was).
@@ -588,7 +689,9 @@ impl<P> Providers<P> {
         let priced_here = priced_by_user(kind, &model);
         let mut given: Cfg = values.iter().filter(|(k, _)| b.fields.iter().chain(priced_here).any(|f| f.name == k.as_str()))
             .map(|(k, v)| (k.clone(), json!(kalino_base::py::str_of(v).trim()))).collect();
-        if let Some(refused) = given.iter().map(|(k, v)| wrong(k, v.as_str().unwrap_or(""))).find(|w| !w.is_empty()) {
+        let refused = given.iter().map(|(k, v)| (k, v.as_str().unwrap_or("")))
+            .map(|(k, v)| [wrong(k, v), crate::providers::address_wrong(kind, k, v)].concat()).find(|w| !w.is_empty());
+        if let Some(refused) = refused {
             return Ok(refused);
         }
         let prices: Vec<String> = PRICES.iter().map(|f| given.remove(f.name).map(|v| kalino_base::py::str_of(&v)))
@@ -690,6 +793,98 @@ impl<P> Providers<P> {
         Ok(())
     }
 
+    /// Signed out of the ChatGPT plan in the window (providers' sign_out). Where it was the model in use, the run goes
+    /// on with none until another is picked, as after kalino logout in another terminal: catch_up sees it.
+    fn sign_out(&mut self) -> Result<(), SettingsError> {
+        let in_use = self.using() == "chatgpt";
+        let left = crate::providers::sign_out(&self.store, &self.plan_store)?;
+        self.email = String::new();
+        if !left.is_empty() {
+            self.post(&left, "error");
+        } else if in_use && self.none.is_some() {
+            self.left_model = true;              // catch_up goes on with no model, and says so
+        } else {
+            self.post(&tr("Signed out", &[]), "ok");
+        }
+        Ok(())
+    }
+
+    /// The way the user is heard, picked in the window (or kept anew with its fields changed): the next thing said is
+    /// heard so (crate::hearing's by_choice reads it then); speech recognition on this computer has its models fetched
+    /// meanwhile, where they are not here yet. One that still needs a field is not used: its fields are what is shown.
+    fn hear_with(&mut self, kind: &str) -> Result<bool, SettingsError> {
+        if !self.missing(kind)?.is_empty() {
+            self.post("", "");
+            return Ok(false);
+        }
+        let title = self.catalog()?.into_iter().find(|(k, _)| k == kind).map(|(_, b)| tr(&b.title, &[])).unwrap_or_default();
+        let ready = tr("Speech recognition: {name}", &[("name", &title)]);
+        *HEARING_PICKED.lock().unwrap_or_else(|e| e.into_inner()) = kind.to_string();
+        if kind == LOCAL {
+            let desk = self.desk.clone();
+            let (said, store) = (ready.clone(), self.store.clone());
+            // the way heard until now goes on while the models load; this computer's hears once they are here
+            let told = Box::new(move |went: Result<(), String>| {
+                if *HEARING_PICKED.lock().unwrap_or_else(|e| e.into_inner()) != LOCAL {
+                    return;                                 // another way was picked meanwhile
+                }
+                let (note, tone) = match went.and_then(|()| keep(LOCAL, &Map::new(), true, &store, &|_| {}).map_err(|e| e.0)) {
+                    Ok(_) => (said, "ok"),
+                    Err(why) => (why, "error"),             // said as the download or the loading says it
+                };
+                if let Some(desk) = desk.filter(|d| d.serves("chat")) {
+                    desk.chat("note", &note, "", "", tone);
+                }
+            });
+            if crate::hearing::warm_local(self.retry.clone(), told) || crate::hearing::warming() {
+                self.post(&tr("Speech recognition is loading; speech is recognized once it is ready.", &[]), "wait");
+                return Ok(true);
+            }
+        }
+        if kind != LOCAL {                                  // used once it is tried and works; else the way before
+            return self.try_hearing(kind, true);
+        }
+        keep(kind, &Map::new(), true, &self.store, &|_| {})?;
+        self.post(&ready, "ok");
+        Ok(true)
+    }
+
+    /// A way of hearing's fields put back as `before` had them (a change to the one in use that did not work).
+    fn put_back(&mut self, kind: &str, before: &Cfg) -> Result<(), SettingsError> {
+        let cat = self.catalog()?;
+        let Some((_, b)) = cat.iter().find(|(k, _)| k == kind) else { return Ok(()) };
+        // a field it did not have is emptied again (an App ID added to a key that went alone)
+        let had: Cfg = b.fields.iter().map(|f| (f.name.to_string(), before.get(f.name).cloned().unwrap_or(json!(""))))
+            .collect();
+        let using = self.using();
+        self.settings = keep(kind, &had, false, &self.store, &|_| {})?;
+        self.settings.insert("use".into(), json!(using));
+        self.show();
+        Ok(())
+    }
+
+    /// A speech API (or a server of the user's own) tried with what it keeps, the menu saying so meanwhile; then said
+    /// whether it works; with `then_use`, it is the way of hearing from then on where it works. Whether it works.
+    fn try_hearing(&mut self, kind: &str, then_use: bool) -> Result<bool, SettingsError> {
+        if !is_speech(kind) || kind == LOCAL {
+            return Ok(true);
+        }
+        let title = self.catalog()?.into_iter().find(|(k, _)| k == kind).map(|(_, b)| tr(&b.title, &[]))
+            .unwrap_or_else(|| kind.to_string());
+        self.post(&tr("Checking {name}", &[("name", &title)]), "wait");    // shown while it is tried
+        let went = (self.tried)(kind, &self.store).and_then(|()| match then_use {
+            true => keep(kind, &Map::new(), true, &self.store, &|_| {}).map(|_| ()).map_err(|e| e.0),
+            false => Ok(()),
+        });
+        let works = went.is_ok();
+        match went {
+            Ok(()) if then_use => self.post(&tr("Speech recognition: {name}", &[("name", &title)]), "ok"),
+            Ok(()) => self.post(&tr("{name} works", &[("name", &title)]), "ok"),
+            Err(why) => self.post(&why, "error"),
+        }
+        Ok(works)
+    }
+
     /// A new conversation, begun in the window: the run is handed a planner made anew on the provider in use, as it is
     /// set for this run, which knows nothing of what was said before (a model switched to with nothing said to it
     /// yet), from the next request on; what was typed before the run began goes with the old one, never sent. Said in
@@ -740,6 +935,9 @@ impl<P> Providers<P> {
             }
         };
         if !choose::plan_granted(&grant) {
+            // an account with no plan is kept no more: the window shows no Sign out for it, and another account signs in
+            crate::providers::sign_out(&self.store, &self.plan_store)?;
+            self.email = String::new();
             self.post(&choose::no_plan_line(), "error");
             return Ok(());
         }
@@ -791,8 +989,13 @@ impl<P: Clone> Providers<P> {
     /// Goes over to the provider in use by the settings file, when that is another one than it was, or has other
     /// settings now.
     pub fn catch_up(&mut self) -> Result<(), SettingsError> {
+        let heard_as = hearing_of(&self.store).unwrap_or_else(|_| self.heard_as.clone());
+        let heard_anew = heard_as != std::mem::replace(&mut self.heard_as, heard_as.clone());
         let now = self.kept();
         if now == self.known {
+            if heard_anew {
+                self.show();                     // a way of hearing kept behind (warm_local): the window shows it
+            }
             return Ok(());
         }
         self.known = now.clone();
@@ -804,14 +1007,19 @@ impl<P: Clone> Providers<P> {
             self.given.remove(&kind);            // what the user has just set counts over what this run started with
             return self.use_provider(&kind, "");
         }
+        self.without_model();
+        Ok(())
+    }
+
+    /// The model in use is gone: the run goes on with none until another is picked, and the menu says so.
+    fn without_model(&mut self) {
         self.settings.insert("use".into(), json!(""));
         self.given = Map::new();
-        let Some(none) = self.none.clone() else { return Ok(()) };
+        let Some(none) = self.none.clone() else { return };
         if let Some(run) = self.run.as_mut() {
             (run.hand)(none, "");
         }
         self.post(&tr("Signed out", &[]), "wait");
-        Ok(())
     }
 }
 
@@ -855,6 +1063,7 @@ fn read_inbox<P: Clone + Send + 'static>(menu: &Arc<Mutex<Providers<P>>>, over: 
             return;
         }
     };
+    looking(menu);                               // beside: the start waits for nothing of it
     {
         let mut m = hold(menu);
         m.show_config(None);    // the settings at once (listening all the time or not), before what the network lists
@@ -882,6 +1091,16 @@ fn read_inbox<P: Clone + Send + 'static>(menu: &Arc<Mutex<Providers<P>>>, over: 
             match e.get("kind").and_then(Value::as_str) {
                 Some("update") => updating(menu),
                 Some("retry") => retrying(menu),
+                Some("configure") => {
+                    let again = {
+                        let mut m = hold(menu);
+                        m.take(&e);
+                        std::mem::take(&mut m.look_again)
+                    };
+                    if again {
+                        looking(menu);           // check_updates turned on: the look of the day, if not made yet
+                    }
+                }
                 _ => hold(menu).take(&e),
             }
         }
@@ -904,7 +1123,7 @@ fn retrying<P: Send + 'static>(menu: &Arc<Mutex<Providers<P>>>) {
     };
     let menu = menu.clone();
     let _ = std::thread::Builder::new().name("retry".into()).spawn(move || {
-        let fetched = retry();
+        let fetched = retry(crate::hearing::START_LOADS.load(std::sync::atomic::Ordering::SeqCst) == crate::hearing::TURNS);
         let mut m = hold(&menu);
         m.retrying = false;
         match fetched {
@@ -947,7 +1166,7 @@ fn updating<P: Send + 'static>(menu: &Arc<Mutex<Providers<P>>>) {
             }
             Ok(Updated::Placed(version, _)) => {
                 m.newer.clear();
-                m.post(&tr("Kalino {version} is in place: quit Kalino, then run kalino in a new terminal",
+                m.post(&tr("Kalino {version} is installed: quit Kalino, then run kalino in a new terminal",
                            &[("version", &version)]), "ok");
             }
             Ok(Updated::Yours(version, command)) => {
@@ -959,9 +1178,40 @@ fn updating<P: Send + 'static>(menu: &Arc<Mutex<Providers<P>>>) {
     });
 }
 
-/// The settings files looked at until `over`: the providers' (catch_up) and the others' (config_changed), each taken
-/// when it changed.
-fn follow<P: Clone>(menu: &Mutex<Providers<P>>, over: &AtomicBool) {
+/// The daily look at the releases (update::daily) on a thread of its own, where the setting check_updates is on and no
+/// look is under way: a later version than this one that it saw becomes the menu's newer one, which the window's
+/// settings and the agent's menu name, unless an update under way has the last word. Nothing is said, whatever it
+/// finds.
+fn looking<P: Send + 'static>(menu: &Arc<Mutex<Providers<P>>>) {
+    let (ask, file) = {
+        let mut m = hold(menu);
+        if m.looking || !m.looks() {
+            return;
+        }
+        m.looking = true;
+        (m.ask.clone(), m.looked_file.clone())
+    };
+    let looked = menu.clone();
+    let begun = std::thread::Builder::new().name("update-look".into()).spawn(move || {
+        let found = update::daily(&file, &update::today(), update::VERSION, &*ask);
+        let mut m = hold(&looked);
+        m.looking = false;
+        match found {
+            Some(version) if !m.updating && m.newer != version && m.looks() => {
+                m.newer = version;
+                m.show();
+            }
+            _ => {}
+        }
+    });
+    if begun.is_err() {
+        hold(menu).looking = false;
+    }
+}
+
+/// The settings files looked at until `over`: the providers' (catch_up) and the others' (config_changed, then the
+/// daily look where check_updates was turned on there), each taken when it changed.
+fn follow<P: Clone + Send + 'static>(menu: &Arc<Mutex<Providers<P>>>, over: &AtomicBool) {
     let modified = |file: &Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
     let mut seen = None;
     let mut config_seen = modified(&hold(menu).config_file);        // as the menu read it when it was made
@@ -984,6 +1234,11 @@ fn follow<P: Clone>(menu: &Mutex<Providers<P>>, over: &AtomicBool) {
             let mut m = hold(menu);
             if let Err(why) = m.config_changed() {
                 (m.say)(&why.0);
+            }
+            let again = std::mem::take(&mut m.look_again);
+            drop(m);
+            if again {
+                looking(menu);
             }
         }
         std::thread::sleep(Duration::from_secs_f64(FOLLOWS));

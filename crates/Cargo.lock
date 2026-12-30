@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "kalino"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "crossterm",
@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-base"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "fancy-regex",
  "image-webp",
@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-desktop"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "kalino-agent-core",
  "kalino-base",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-engine"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "flate2",
  "getrandom 0.4.4",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-judge"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "fancy-regex",
  "kalino-base",
@@ -1917,12 +1917,14 @@ dependencies = [
 
 [[package]]
 name = "kalino-models"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "getrandom 0.4.4",
  "kalino-base",
+ "kalino-voice",
  "libc",
  "rcgen",
  "ring",
@@ -1935,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-planner"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "fancy-regex",

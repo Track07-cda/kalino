@@ -132,9 +132,20 @@ export function choose(item: P.Item): P.Folder {
   return { kind: "folder", name: item.name, at: String(item.value ?? "") };
 }
 
+/** The shortcut changed in the window: the app takes the next key pressed as the shortcut and sends it to the core. */
+export function changeKeys(): P.Shortcut {
+  return { kind: "shortcut" };
+}
+
 /** A setting set to `value` in the window, or back to its default (null): the event the core keeps it by. */
 export function configure(item: P.Item, value: P.Value | null): P.Configure {
   return value === null ? { kind: "configure", name: item.name, reset: true } : { kind: "configure", name: item.name, value };
+}
+
+/** Whether the window lists a setting: the shortcut only where its app names the keys it watches (`keys`, the host's:
+ *  a Windows agent started without its keyboard hook watches none). */
+export function listed(item: P.Item, keys: string): boolean {
+  return item.kind !== "keys" || keys !== "";
 }
 
 /** What a setting shows as its value: keys by the names its app gives them (the host's), a switch nothing (its switch
@@ -142,7 +153,7 @@ export function configure(item: P.Item, value: P.Value | null): P.Configure {
 export function shown(item: P.Item, keys: string): string {
   switch (item.kind) {
     case "keys":
-      return keys || (item.value as number[]).join(", ");
+      return keys;
     case "switch":
       return "";
     case "choice":

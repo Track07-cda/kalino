@@ -37,8 +37,12 @@ fn input_method(ime: HWND, what: u32) -> Option<u32> {
 
 /// Whether a modifier key is down other than `own`, the ones the agent holds itself: the user has a hand on it.
 pub fn held(own: &[u16]) -> bool {
-    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter()
-        .any(|k| !own.contains(&k.0) && unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| !own.contains(&k.0) && down(k.0))
+}
+
+/// Whether a key is down now, as the system has it (a virtual-key code, left and right apart or not).
+pub fn down(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
 }
 
 impl Board {

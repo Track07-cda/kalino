@@ -1,6 +1,7 @@
 // The conversation as the window shows it, from the lines the core sends ({"chat": line}): the user's words in one line
 // for one stretch of talk (Transcript); anything else ends the stretch. Any other line with the key of an earlier one
-// rewrites that one where it is (how far a long reply has come). The same rules as the Mac's and Windows' panels.
+// rewrites that one where it is (how far a long reply has come). Every platform's window is this page, so these are
+// the rules on each.
 import type * as P from "./gen/protocol";
 import { Transcript } from "./transcript";
 

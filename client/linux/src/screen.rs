@@ -1,5 +1,7 @@
-//! Capture the root in physical pixels. EWMH windows are stacked back to front.
+//! Capture a display of the root in physical pixels: each RandR monitor is a display (the whole root is one where the
+//! server has none), at the root's own coordinates. EWMH windows are stacked back to front.
 use kalino_agent_core::{
+    display::Display,
     frame::{shrink, Frame, Region},
     rest::Redraws,
     wire::{unable, Error},
@@ -11,6 +13,7 @@ use x11rb::{
     protocol::{
         composite::ConnectionExt as _,
         damage::{self, ConnectionExt as _},
+        randr::ConnectionExt as _,
         shape::{self, ConnectionExt as _},
         xfixes::ConnectionExt as _,
         xproto::*,
@@ -23,7 +26,7 @@ pub fn err(e: impl std::fmt::Display) -> Error {
     Error::Unable(e.to_string())
 }
 x11rb::atom_manager! {pub Atoms: AtomCookies {
-    _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_NAME, _NET_WM_PID, _XROOTPMAP_ID,
+    _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_FRAME_EXTENTS, _NET_WM_NAME, _NET_WM_PID, _XROOTPMAP_ID,
 }}
 /// The agent's own windows on the screen, which a picture of it does not show and a click of the agent's goes through:
 /// its windows (the page's and what that opens, a tooltip or a menu, as the screen has them, frames and all:
@@ -44,7 +47,10 @@ pub struct Screen {
     atoms: Atoms,
     pub redraws: Option<Arc<Redraws>>,
     cursor: bool,
+    monitors: bool,
     pub overlay: Mutex<Overlays>,
+    /// the box of the root the last picture was of, which the redraws are told in
+    pictured: Arc<Mutex<Option<Rectangle>>>,
 }
 
 impl Screen {
@@ -68,14 +74,73 @@ impl Screen {
             .ok()
             .and_then(|q| q.reply().ok())
             .is_some();
+        let monitors = conn
+            .randr_query_version(1, 5)
+            .ok()
+            .and_then(|q| q.reply().ok())
+            .is_some_and(|v| (v.major_version, v.minor_version) >= (1, 5));
+        let pictured = Arc::new(Mutex::new(None));
         Ok(Self {
             conn,
             root,
             atoms,
             cursor,
+            monitors,
             overlay: Mutex::default(),
-            redraws: damage(root).ok(),
+            redraws: damage(root, pictured.clone()).ok(),
+            pictured,
         })
+    }
+    /// The displays: RandR's monitors, the primary one main (the first where none is); the whole root where the server
+    /// lists none.
+    pub fn displays(&self) -> Vec<Display> {
+        let listed = self
+            .monitors
+            .then(|| self.conn.randr_get_monitors(self.root, true).ok()?.reply().ok())
+            .flatten()
+            .map(|m| m.monitors)
+            .unwrap_or_default();
+        let mut out: Vec<Display> = listed
+            .iter()
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| {
+                let name = self
+                    .conn
+                    .get_atom_name(m.name)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|n| String::from_utf8_lossy(&n.name).into_owned())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| format!("{}x{}+{}+{}", m.width, m.height, m.x, m.y));
+                Display::plain(&name, m.x.into(), m.y.into(), m.width.into(), m.height.into(), m.primary)
+            })
+            .collect();
+        if out.is_empty() {
+            if let Ok((w, h)) = self.size() {
+                out.push(Display::plain("screen", 0.0, 0.0, w.into(), h.into(), true));
+            }
+        }
+        if !out.iter().any(|d| d.main) {
+            if let Some(first) = out.first_mut() {
+                first.main = true;
+            }
+        }
+        out
+    }
+    /// Where the pointer is on the root.
+    pub fn pointer(&self) -> Option<(f64, f64)> {
+        let p = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        p.same_screen.then(|| (p.root_x.into(), p.root_y.into()))
+    }
+    /// The box of a window on the root, its frame left out.
+    pub fn place(&self, w: Window) -> Option<[f64; 4]> {
+        let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
+        let at = self.conn.translate_coordinates(w, self.root, 0, 0).ok()?.reply().ok()?;
+        Some([at.dst_x.into(), at.dst_y.into(), g.width.into(), g.height.into()])
+    }
+    /// Whether a window is one of the agent's own: this process's (whose), a window inside one of its windows too.
+    pub fn mine(&self, w: Window) -> bool {
+        self.whose(&[w])[0] == Some(std::process::id())
     }
     pub fn size(&self) -> Result<(u16, u16), Error> {
         let g = self
@@ -86,43 +151,54 @@ impl Screen {
             .map_err(err)?;
         Ok((g.width, g.height))
     }
-    pub fn grab(&self) -> Result<Frame, Error> {
-        let (w, h) = self.size()?;
+    /// A display's part of the root, in its pixels.
+    pub fn grab(&self, on: &Display) -> Result<Frame, Error> {
+        let (rw, rh) = self.size()?;
+        let (x0, y0) = (on.x.max(0.0) as i32, on.y.max(0.0) as i32);
+        let w = (on.w as i32).min(i32::from(rw) - x0);
+        let h = (on.h as i32).min(i32::from(rh) - y0);
+        if w <= 0 || h <= 0 {
+            return unable(format!("display {} lies off the X screen", on.id));
+        }
+        let (w, h) = (w as u16, h as u16);
         let own = self.own();
         let mut overlay = self.overlay.lock().unwrap();
         overlay.windows = own;
         let shot = self
             .conn
-            .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, w, h, u32::MAX)
+            .get_image(ImageFormat::Z_PIXMAP, self.root, x0 as i16, y0 as i16, w, h, u32::MAX)
             .map_err(err)?
             .reply()
             .map_err(err)?;
         if shot.data.len() != usize::from(w) * usize::from(h) * 4 {
             return unable("unexpected X image stride");
         }
+        *self.pictured.lock().unwrap() = Some(Rectangle { x: x0 as i16, y: y0 as i16, width: w, height: h });
         let mut frame = Frame::new(w as usize, h as usize, shot.data).map_err(Error::Unable)?;
         let excluded = overlay.clone();
         for (_, rect) in excluded.windows.iter().chain(excluded.ring.iter()) {
-            self.behind(&mut frame, &excluded, *rect)?;
+            self.behind(&mut frame, (x0, y0), &excluded, *rect)?;
         }
         Ok(frame)
     }
 
     // Read live backing pixmaps under the floating window. Never unmap it to take a
     // picture: that would flash and cause another round of DAMAGE notifications.
-    fn behind(&self, frame: &mut Frame, excluded: &Overlays, rect: Rectangle) -> Result<(), Error> {
+    // The frame is of the root from `origin`; boxes are the root's.
+    fn behind(&self, frame: &mut Frame, origin: (i32, i32), excluded: &Overlays, rect: Rectangle) -> Result<(), Error> {
         let c = &self.conn;
-        let left = i32::from(rect.x).max(0);
-        let top = i32::from(rect.y).max(0);
-        let right = (i32::from(rect.x) + i32::from(rect.width)).min(frame.width as i32);
-        let bottom = (i32::from(rect.y) + i32::from(rect.height)).min(frame.height as i32);
+        let (ox, oy) = origin;
+        let left = i32::from(rect.x).max(ox);
+        let top = i32::from(rect.y).max(oy);
+        let right = (i32::from(rect.x) + i32::from(rect.width)).min(ox + frame.width as i32);
+        let bottom = (i32::from(rect.y) + i32::from(rect.height)).min(oy + frame.height as i32);
         if left >= right || top >= bottom {
             return Ok(());
         }
         // Empty areas against a solid root have no backing pixmap.
         for y in top..bottom {
-            let row = y as usize * frame.width;
-            frame.pixels[(row + left as usize) * 4..(row + right as usize) * 4].fill(0);
+            let row = (y - oy) as usize * frame.width;
+            frame.pixels[(row + (left - ox) as usize) * 4..(row + (right - ox) as usize) * 4].fill(0);
         }
         let mut layer = |pixmap, x: i32, y: i32, w: i32, h: i32| {
             let (l, t) = (left.max(x), top.max(y));
@@ -151,7 +227,7 @@ impl Screen {
                 return;
             }
             for (j, src) in image.data.chunks_exact(stride).enumerate() {
-                let offset = ((t as usize + j) * frame.width + l as usize) * 4;
+                let offset = (((t - oy) as usize + j) * frame.width + (l - ox) as usize) * 4;
                 let dst = &mut frame.pixels[offset..offset + stride];
                 if image.depth == 32 {
                     for (s, d) in src
@@ -237,16 +313,18 @@ impl Screen {
         }
         result
     }
-    pub fn compose(&self, f: &Frame, width: usize) -> Frame {
+    /// A picture of a display with the pointer drawn in where it is.
+    pub fn compose(&self, f: &Frame, on: &Display, width: usize) -> Frame {
         let mut out = f.clone();
+        let (ox, oy) = (on.x.max(0.0) as i32, on.y.max(0.0) as i32);
         if let Some(c) = self
             .cursor
             .then(|| self.conn.xfixes_get_cursor_image().ok()?.reply().ok())
             .flatten()
         {
             for (i, pixel) in c.cursor_image.iter().enumerate() {
-                let x = i as i32 % c.width as i32 + c.x as i32 - c.xhot as i32;
-                let y = i as i32 / c.width as i32 + c.y as i32 - c.yhot as i32;
+                let x = i as i32 % c.width as i32 + c.x as i32 - c.xhot as i32 - ox;
+                let y = i as i32 / c.width as i32 + c.y as i32 - c.yhot as i32 - oy;
                 if x < 0 || y < 0 || x as usize >= out.width || y as usize >= out.height {
                     continue;
                 }
@@ -263,27 +341,16 @@ impl Screen {
             out
         }
     }
-    /// The agent's own windows where they show, bottom to top: each of the screen's windows this process made (its
-    /// _NET_WM_PID), the frame a window manager put round one and all; and where each lies.
+    /// The agent's own windows where they show, bottom to top: each of the screen's windows that is this process's
+    /// (whose), the frame a window manager put round one and all; and where each lies.
     pub fn own(&self) -> Vec<(Window, Rectangle)> {
         let Some(tops) = self.conn.query_tree(self.root).ok().and_then(|c| c.reply().ok()) else { return Vec::new() };
-        let me = std::process::id();
-        let pid = |w: Window| {
-            self.conn.get_property(false, w, self.atoms._NET_WM_PID, AtomEnum::CARDINAL, 0, 1).ok()
-        };
-        let read = |c: Option<x11rb::cookie::Cookie<'_, RustConnection, GetPropertyReply>>| {
-            c.and_then(|c| c.reply().ok()).and_then(|p| p.value32()?.next())
-        };
-        let asked: Vec<_> = tops.children.iter().map(|&w| (w, self.conn.get_window_attributes(w).ok(), pid(w))).collect();
-        let shown: Vec<(Window, Option<u32>)> = asked.into_iter()
-            .filter_map(|(w, a, p)| (a?.reply().ok()?.map_state == MapState::VIEWABLE).then(|| (w, read(p))))
+        let asked: Vec<_> = tops.children.iter().map(|&w| (w, self.conn.get_window_attributes(w).ok())).collect();
+        let shown: Vec<Window> = asked.into_iter()
+            .filter_map(|(w, a)| (a?.reply().ok()?.map_state == MapState::VIEWABLE).then_some(w))
             .collect();
-        let framed = |w: Window| {           // a frame's own client window says whose it is
-            let held = self.conn.query_tree(w).ok().and_then(|c| c.reply().ok()).map(|t| t.children).unwrap_or_default();
-            held.into_iter().map(pid).collect::<Vec<_>>().into_iter().any(|c| read(c) == Some(me))
-        };
-        let mine: Vec<Window> = shown.into_iter()
-            .filter(|&(w, p)| p == Some(me) || (p.is_none() && framed(w))).map(|(w, _)| w).collect();
+        let me = Some(std::process::id());
+        let mine: Vec<Window> = shown.iter().zip(self.whose(&shown)).filter(|(_, p)| *p == me).map(|(&w, _)| w).collect();
         mine.into_iter().filter_map(|w| {
             let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
             let border = 2 * g.border_width;
@@ -329,26 +396,51 @@ impl Screen {
             })
             .unwrap_or(0)
     }
+    /// Whose each of these windows is (whose), asked on the screen's connection.
+    pub fn whose(&self, windows: &[Window]) -> Vec<Option<u32>> {
+        whose(&self.conn, self.atoms._NET_WM_PID, windows)
+    }
+    /// The window with the keyboard and its app; none where that is one of the agent's own (mine), as while the user
+    /// types to Kalino in its window.
     pub fn focus(&self) -> (String, String) {
         let w = self.active();
-        if w <= 1 || w == self.root {
+        if w <= 1 || w == self.root || self.mine(w) {
             return Default::default();
         }
         (format!("0x{w:08x}"), self.app(w))
     }
+    /// The windows front to back, as the window manager stacks the windows it frames (or as the X server stacks
+    /// them, without one), each with the process it is of (whose): never one of the agent's own, nor the mark of
+    /// its click.
     pub fn windows(&self) -> Vec<Value> {
-        let excluded = self.overlay.lock().unwrap().clone();
+        let ring = self.overlay.lock().unwrap().ring.map(|(id, _)| id);
         let ids: Vec<u32> = self
             .prop(self.root, self.atoms._NET_CLIENT_LIST_STACKING)
             .and_then(|p| Some(p.value32()?.collect()))
             .or_else(|| Some(self.conn.query_tree(self.root).ok()?.reply().ok()?.children))
             .unwrap_or_default();
-        ids.into_iter()
+        let shown: Vec<(u32, Value)> = ids
+            .into_iter()
             .rev()
-            .filter(|&w| !excluded.contains(w))
-            .filter_map(|w| self.window(w))
+            .filter(|&w| Some(w) != ring)
+            .filter_map(|w| Some((w, self.window(w)?)))
+            .collect();
+        let owners = self.whose(&shown.iter().map(|(w, _)| *w).collect::<Vec<_>>());
+        let me = std::process::id();
+        shown
+            .into_iter()
+            .zip(owners)
+            .filter(|(_, pid)| *pid != Some(me))
+            .map(|((_, mut v), pid)| {
+                v["pid"] = json!(pid.unwrap_or(0));
+                v
+            })
             .collect()
     }
+    /// A window where it shows: its own box with the frame its window manager draws round it (extents), as a Mac's
+    /// and Windows' windows are given, so that a click on its title bar is in it (the engine's window_at, which moves
+    /// a batch's keys to the window its click lands in). On 12-28 the box without the frame put a viewer's title bar
+    /// in no window, and alt+f4 after a click there was held back as window_changed.
     fn window(&self, w: u32) -> Option<Value> {
         let attrs = self.conn.get_window_attributes(w).ok()?.reply().ok()?;
         if attrs.map_state != MapState::VIEWABLE || attrs.class != WindowClass::INPUT_OUTPUT {
@@ -365,10 +457,24 @@ impl Screen {
         if title.is_empty() {
             title = self.text(w, AtomEnum::WM_NAME);
         }
+        let [left, right, top, bottom] = self.extents(w);
         Some(
             json!({"id":format!("0x{w:08x}"),"app":self.app(w),"title":title,
-                "x":at.dst_x,"y":at.dst_y,"w":g.width,"h":g.height,"pid":self.number(w,self.atoms._NET_WM_PID).unwrap_or(0)}),
+                "x":i64::from(at.dst_x) - left,"y":i64::from(at.dst_y) - top,
+                "w":i64::from(g.width) + left + right,"h":i64::from(g.height) + top + bottom}),
         )
+    }
+    /// What a window manager's frame adds round a window on each side, left, right, top and bottom: its borders and
+    /// its title bar, as the window manager says them (_NET_FRAME_EXTENTS); nothing where it says none.
+    fn extents(&self, w: u32) -> [i64; 4] {
+        let said: Vec<u32> = self
+            .prop(w, self.atoms._NET_FRAME_EXTENTS)
+            .and_then(|p| Some(p.value32()?.collect()))
+            .unwrap_or_default();
+        match said[..] {
+            [left, right, top, bottom] => [left, right, top, bottom].map(i64::from),
+            _ => [0; 4],
+        }
     }
     pub fn activate(&self, target: &str) -> Result<(), Error> {
         let list = self.windows();
@@ -414,7 +520,37 @@ impl Screen {
     }
 }
 
-fn damage(root: Window) -> Result<Arc<Redraws>, Error> {
+/// Whose each window is, the process that made it, as the windows say it (_NET_WM_PID, the `said` atom): a window's
+/// own, else that of the nearest window it is in that says one (a part of a window, as the one a GTK window takes the
+/// keyboard in); where none does, that of a window it holds (the frame a window manager puts round a window says
+/// nothing of its own). The agent's own windows are those whose process is this one.
+pub fn whose(c: &RustConnection, said: Atom, windows: &[Window]) -> Vec<Option<u32>> {
+    let ask = |of: &[Window]| -> Vec<Option<u32>> {
+        let asked: Vec<_> = of.iter().map(|&w| c.get_property(false, w, said, AtomEnum::CARDINAL, 0, 1).ok()).collect();
+        asked.into_iter().map(|p| p?.reply().ok()?.value32()?.next()).collect()
+    };
+    let tree = |w: Window| c.query_tree(w).ok()?.reply().ok();
+    let mut found = ask(windows);
+    for (i, &w) in windows.iter().enumerate() {
+        if found[i].is_some() {
+            continue;
+        }
+        let Some(t) = tree(w) else { continue };
+        let mut up = t.parent;
+        while found[i].is_none() && up != t.root && up != x11rb::NONE {
+            found[i] = ask(&[up])[0];
+            up = tree(up).map_or(x11rb::NONE, |u| u.parent);
+        }
+        if found[i].is_none() {
+            found[i] = ask(&t.children).into_iter().flatten().next();
+        }
+    }
+    found
+}
+
+/// The redraws of the root, as they show in the box of it the last picture was of (`pictured`): one elsewhere is none
+/// of the picture's.
+fn damage(root: Window, pictured: Arc<Mutex<Option<Rectangle>>>) -> Result<Arc<Redraws>, Error> {
     let (x, _) = x11rb::connect(None).map_err(err)?;
     x.damage_query_version(1, 1)
         .map_err(err)?
@@ -432,10 +568,11 @@ fn damage(root: Window) -> Result<Arc<Redraws>, Error> {
             // One update of the screen comes as a run of rectangles: together they are one redraw.
             let mut areas = Vec::new();
             let mut next = Some(first);
+            let seen = *pictured.lock().unwrap();
             while let Some(event) = next {
                 if let Event::DamageNotify(e) = event {
                     let a = e.area;
-                    areas.extend(Region::at(a.x.into(), a.y.into(), a.width.into(), a.height.into()));
+                    areas.extend(within(a, seen));
                 }
                 next = x.poll_for_event().ok().flatten();
             }
@@ -445,4 +582,16 @@ fn damage(root: Window) -> Result<Arc<Redraws>, Error> {
         }
     });
     Ok(r)
+}
+
+/// A box of the root as the picture of `seen` has it (its pixels from its top left), the part of it there; the root's
+/// own where no picture has been taken.
+fn within(a: Rectangle, seen: Option<Rectangle>) -> Option<Region> {
+    let Some(s) = seen else {
+        return Region::at(a.x.into(), a.y.into(), a.width.into(), a.height.into());
+    };
+    let (x0, y0) = (i64::from(a.x).max(s.x.into()), i64::from(a.y).max(s.y.into()));
+    let x1 = (i64::from(a.x) + i64::from(a.width)).min(i64::from(s.x) + i64::from(s.width));
+    let y1 = (i64::from(a.y) + i64::from(a.height)).min(i64::from(s.y) + i64::from(s.height));
+    (x1 > x0 && y1 > y0).then(|| Region::at(x0 - i64::from(s.x), y0 - i64::from(s.y), x1 - x0, y1 - y0)).flatten()
 }

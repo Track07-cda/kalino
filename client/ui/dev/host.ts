@@ -1,7 +1,7 @@
 // A stand-in for the app that holds the window, in the dev server only (npm run dev; the build never has it): it plays
 // protocol/samples to the window as a first start shows them (the core not running at first, then running; no model
 // yet, two permissions missing, the voice models coming down and failing) and as a session goes on (the user's words and a long reply coming in pieces under their
-// keys), and answers what the window sends roughly as the core and the app would, so the window can be seen and tried
+// keys; the island at #island too, with the microphone's loudness), and answers what the window sends roughly as the core and the app would, so the window can be seen and tried
 // in a browser. Each event the window sends is checked against the schema; one that is not a message is an error in
 // the console.
 import Ajv2020 from "ajv/dist/2020";
@@ -24,7 +24,8 @@ const sendable = new Ajv2020({ strict: false })
 
 let handler: ((m: P.Show | P.HostMessage) => void) | null = null;
 const given = sample<P.Providers>("show-providers").providers;
-let status: P.Status = { ...given, use: "", name: "", note: "", tone: "", models: [] };
+let status: P.Status = { ...given, use: "", name: "", note: "", tone: "", models: [],
+                         speech: given.speech && { ...given.speech, use: "" } };     // nothing picked yet: a first start
 let missing = sample<P.HostMessage>("app-permissions").host.permissions?.missing ?? [];
 let listening = false;
 let config = sample<P.Config>("show-config").config;
@@ -62,8 +63,6 @@ function replay(): void {
   later(100, sample("app-listening"));
   later(100, sample("app-core"));
   later(100, { host: { permissions: { missing } } });
-  later(100, sample("show-download-running"));
-  later(1500, sample("show-download-failed"));
   later(300, { host: { core: { running: true, lines: [] } } });
   later(300, sample("show-chat-note"));
   const user = sample<P.Chat>("show-chat-user");
@@ -76,28 +75,35 @@ function replay(): void {
   later(600, sample("show-state-choose-box"));
   later(900, sample("show-state-done"));
   later(100, sample("show-caption"));
+  later(100, sample("app-island"));
+}
+
+/** Loudness for the island while listening. */
+setInterval(() => listening && handler?.({ host: { level: Math.random() * 0.8 } }), 150);
+
+/** Every provider: the models' and speech recognition's. */
+function everyProvider(): P.Provider[] {
+  return [...status.groups.flatMap((g) => g.providers), ...(status.speech?.providers ?? [])];
 }
 
 /** A provider's fields after a set (and a sign-in), and whether it is ready then. */
 function setFields(id: string, given: P.Settings, signedIn = false): void {
-  for (const g of status.groups) {
-    for (const p of g.providers.filter((p) => p.id === id)) {
-      for (const f of p.fields) {
-        const v = given[f.name];
-        if (v !== undefined) {
-          f.missing = false;
-          if (f.secret) {
-            f.set = true;
-          } else {
-            f.value = v;
-          }
+  for (const p of everyProvider().filter((p) => p.id === id)) {
+    for (const f of p.fields) {
+      const v = given[f.name];
+      if (v !== undefined) {
+        f.missing = false;
+        if (f.secret) {
+          f.set = true;
+        } else {
+          f.value = v;
         }
       }
-      const login = p.needs.includes("login") && !signedIn ? ["login"] : [];
-      p.needs = [...login, ...p.fields.filter((f) => f.missing).map((f) => f.name)];
-      p.ready = !p.needs.length;
-      p.detail = p.ready ? "" : `still to fill in: ${p.needs.join(", ")}`;
     }
+    const login = p.needs.includes("login") && !signedIn ? ["login"] : [];
+    p.needs = [...login, ...p.fields.filter((f) => f.missing).map((f) => f.name)];
+    p.ready = !p.needs.length;
+    p.detail = p.ready ? "" : `still to fill in: ${p.needs.join(", ")}`;
   }
 }
 
@@ -127,12 +133,23 @@ function answer(e: P.Event | P.HostEvent): void {
       break;
     case "use":
       setFields(e.provider, e.set ?? {});
+      if (status.speech?.providers.some((p) => p.id === e.provider)) {    // how the user is heard
+        status.speech = { ...status.speech, use: e.provider };
+        later(200, providers({ note: "Speech recognition: " + e.provider, tone: "ok" }));
+        if (e.provider === "local") {
+          download();
+        }
+        break;
+      }
       use(e.provider, e.set?.model ?? "");
       later(200, providers({ note: `Switched to ${status.name}`, tone: "ok" }));
       break;
     case "set":
       setFields(e.provider, e.set);
       later(200, providers({ note: "Saved", tone: "ok" }));
+      break;
+    case "logout":
+      later(200, providers({ account: { signed_in: false, email: "", waiting: false }, note: "Signed out", tone: "ok" }));
       break;
     case "login":
       later(200, providers({ account: { signed_in: false, email: "", waiting: true }, tone: "wait",
@@ -181,6 +198,8 @@ function answer(e: P.Event | P.HostEvent): void {
     case "hide":
     case "minimize":
     case "layout":
+    case "unfold":
+    case "fit":
       break;
   }
 }

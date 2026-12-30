@@ -31,7 +31,7 @@ From the core:
 | `state` | How the run stands, in the user's language, with the step's label and where it acts |
 | `chat` | A line of the conversation: the user's words, what the assistant did or said, or a note |
 | `caption` | The words heard so far |
-| `providers` | The model in use, the models to pick from, each provider's fields, and Kalino's update |
+| `providers` | The model in use, the models to pick from, each provider's fields, the ways the user is heard (`speech`), and Kalino's update |
 | `download` | A voice model downloading: bytes done of the total, running, done or failed |
 | `config` | Kalino's settings as the core keeps them in settings.json, each as it is now |
 
@@ -39,7 +39,8 @@ From a window:
 
 | Event | What it asks |
 |---|---|
-| `use`, `set`, `login`, `signin` | Pick a model, set a provider up, sign in, the browser's answer |
+| `use`, `set`, `login`, `signin` | Pick a model or a way of hearing, set a provider up, sign in, the browser's answer |
+| `logout` | Sign out of the ChatGPT plan; the keys of the others stay |
 | `update` | Put the newest version in place, as `kalino update` does |
 | `say` | Words the user typed to Kalino |
 | `new` | Begin a new conversation |
@@ -54,16 +55,20 @@ To the app that holds the window:
 | `quit` | Quit Kalino |
 | `hide` | Hide the window; the menu bar or the tray shows it again |
 | `minimize` | Minimize the window to the Dock or the taskbar |
-| `layout` | Show the window docked at the side of the screen, or large |
+| `layout` | Show the window docked at the side of the screen, large, or hidden behind the island |
 | `permissions` | Open the page of System Settings where a permission is given |
 | `listen` | Hear the user now, or nothing at all (off stops every hearing, all the time included) |
 | `drag` | Move the window with the pointer, from a press on its head |
 | `folder` | Choose a setting's folder in the system's folder chooser; the folder chosen goes to the core as that setting |
+| `shortcut` | Take the next key pressed as the shortcut that starts and stops listening; it goes to the core as that setting |
+| `key` | A key pressed or let go in the window, for an app that does not see keys in its own window (Windows) |
+| `unfold` | From the island: show the window again |
+| `fit` | From the island: its size, for its window |
 
 From the app to its window:
 
 | Message | What it says |
 |---|---|
-| `host` | Show a view (the conversation or the settings); the permissions still missing; whether the user is heard, all the time, and by which keys; whether the core runs, with its last lines |
+| `host` | Show a view (the conversation or the settings); the window's layout; the permissions still missing; whether the user is heard, all the time, and by which keys, and how loud; whether the pointer is on the island, and whether there is one; whether the core runs, with its last lines |
 
 A secret never comes back from the core: a field that holds one says only whether it is set.

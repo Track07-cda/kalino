@@ -10,9 +10,11 @@ import QuartzCore
 /// leave it free (Bar), in the bar's own type and colour; with no room there, or the bar hidden, at the top of the
 /// screen under it. A window above everything that lets every click through and is left out of the agent's own picture
 /// (the capture leaves this app's windows out), so the model never sees it, and nothing in the menu bar moves aside for
-/// it.
+/// it. It covers the display in use: the main one until the agent says another (show). With the island, the status
+/// line and the words heard are the island's.
 final class Overlay {
     private var window: NSWindow?
+    private var covered = Display(id: String(CGMainDisplayID()), x: 0, y: 0, w: 0, h: 0, main: true)
     private let ring = CAShapeLayer()
     private let inBar = Words(.bar)
     private let underBar = Words(.underBar)
@@ -21,6 +23,7 @@ final class Overlay {
     private var hide: DispatchWorkItem?
     private var hideLine: DispatchWorkItem?
     private var hideCaption: DispatchWorkItem?
+    var island = false
     static let lineStays = 3.0                 // seconds a status line stays, but for acting and choosing
     static let captionStays = 4.0              // seconds the subtitle stays after the last words came
     static let barless = 32                    // points the status line keeps clear at the top with the bar hidden (a
@@ -71,11 +74,18 @@ final class Overlay {
         return view
     }
 
-    /// Cover the main display again once the displays changed (another made main, one plugged in or out, a new
-    /// size); on the main thread. The ring and the subtitle are placed from the view's size as they come, the status
+    /// The screen of a display, by its id; the main one (the one global coordinates start at) when it is not there.
+    private static func screen(of id: String) -> NSScreen? {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        return NSScreen.screens.first { ($0.deviceDescription[key] as? NSNumber).map { String($0.uint32Value) } == id }
+            ?? NSScreen.screens.first
+    }
+
+    /// Cover the display in use again once the displays changed (one plugged in or out, a new size), or another is in
+    /// use; on the main thread. The ring and the subtitle are placed from the view's size as they come, the status
     /// line moves at once.
     func follow() {
-        guard let w = window, let screen = NSScreen.screens.first, w.frame != screen.frame else {
+        guard let w = window, let screen = Overlay.screen(of: covered.id), w.frame != screen.frame else {
             return
         }
         w.setFrame(screen.frame, display: true)
@@ -83,10 +93,16 @@ final class Overlay {
         place()
     }
 
-    /// {"status", "label", "ring": [x, y], "box": [x, y, w, h]} in points from the top left; {} clears. {"caption"}
-    /// alone sets the subtitle and leaves the rest as it is.
-    func show(_ what: [String: Any]) {
-        DispatchQueue.main.async { [self] in take(what) }
+    /// {"status", "label", "ring": [x, y], "box": [x, y, w, h]} in global points from the main display's top left,
+    /// over the display in use (`on`); {} clears. {"caption"} alone sets the subtitle and leaves the rest as it is.
+    func show(_ what: [String: Any], on: Display) {
+        DispatchQueue.main.async { [self] in
+            if on.id != covered.id || on.box != covered.box {
+                covered = on
+                follow()
+            }
+            take(what)
+        }
     }
 
     /// What show is given, on the main thread.
@@ -95,7 +111,9 @@ final class Overlay {
             return
         }
         if let text = what["caption"] as? String {
-            say(text, heard: true)
+            if !island {
+                say(text, heard: true)
+            }
             if what.count == 1 {
                 return
             }
@@ -105,16 +123,16 @@ final class Overlay {
         let status = what["status"] as? String ?? ""
         let state = what["state"] as? String ?? ""
         let label = what["label"] as? String ?? ""
-        let text = CoreState.idle(state) && label.isEmpty ? ""     // the core idle: the menu bar says whether heard
+        let text = island || CoreState.idle(state) && label.isEmpty ? ""
             : [status, label].filter { !$0.isEmpty }.joined(separator: Lang.tr(": "))
         tell(text, stays: CoreState.acts(state) ? nil : Overlay.lineStays)
         var at: CGPoint?
         let ring = (what["ring"] as? [Any] ?? []).compactMap { Wire.number($0) }
         let box = (what["box"] as? [Any] ?? []).compactMap { Wire.number($0) }
         if ring.count == 2 {
-            at = CGPoint(x: ring[0], y: ring[1])
+            at = CGPoint(x: ring[0] - covered.x, y: ring[1] - covered.y)
         } else if box.count == 4 {
-            at = CGPoint(x: box[0] + box[2] / 2, y: box[1] + box[3] / 2)
+            at = CGPoint(x: box[0] + box[2] / 2 - covered.x, y: box[1] + box[3] / 2 - covered.y)
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -153,19 +171,21 @@ final class Overlay {
         }
     }
 
-    /// The status line where there is room for it as the menu bar stands: in it, or under it.
+    /// The status line where there is room for it as the menu bar stands: in it, or under it; on a display other than
+    /// the main one, whose menu bar is the one read, under the top of it.
     private func place() {
         guard let size = inBar.superview?.bounds.size else {
             return
         }
         let whole = inBar.size(line)
-        if !line.isEmpty, let at = bar.room?.place(Double(whole.width)) {
+        let reading = covered.main ? bar : Bar.Reading()
+        if !line.isEmpty, let at = reading.room?.place(Double(whole.width)) {
             let y = size.height - CGFloat(bar.middle) - whole.height / 2
             inBar.show(line, in: NSRect(x: at.from, y: y, width: at.width, height: whole.height).integral)
             underBar.show("")
         } else {
             let s = underBar.size(line, most: size.width * 0.6)
-            let top = CGFloat(bar.strip?.y1 ?? Overlay.barless) + 8
+            let top = CGFloat(reading.strip?.y1 ?? Overlay.barless) + 8
             inBar.show("")
             underBar.show(line, in: NSRect(x: (size.width - s.width) / 2, y: size.height - top - s.height,
                                            width: s.width, height: s.height).integral)

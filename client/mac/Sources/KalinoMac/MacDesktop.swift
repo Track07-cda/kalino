@@ -5,8 +5,8 @@ import Foundation
 import KalinoCore
 
 /// The Mac as the agent's desktop: ScreenCaptureKit's frames, CGEvent's input, the Accessibility API's focus and
-/// controls, the overlay and the microphone. Coordinates are global points from the main display's top left, as
-/// the protocol has them; the picture is one pixel a point.
+/// controls, the overlay and the microphone. Coordinates are global points from the main display's top left (the
+/// agent maps those of its API through the display in use); the picture is of one display, one pixel a point.
 public final class MacDesktop: Desktop {
     private let capture = Capture()
     private let input = Input()
@@ -33,9 +33,50 @@ public final class MacDesktop: Desktop {
         capture.redraws
     }
 
-    public func grab() throws -> Frame {
+    /// The active displays, each as one (a mirror of another is that one).
+    public func displays() -> [Display] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+            return []
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else {
+            return []
+        }
+        return ids.prefix(Int(count)).filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }.map { id in
+            let b = CGDisplayBounds(id)
+            var scale = 1.0
+            if let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 {
+                scale = Double(mode.pixelWidth) / Double(mode.width)
+            }
+            return Display(id: String(id), x: b.minX, y: b.minY, w: b.width, h: b.height, scale: scale,
+                           main: id == CGMainDisplayID())
+        }
+    }
+
+    /// The focused window, where it is listed (not one of this app's), else the frontmost window of another app.
+    public func front() -> CGRect? {
+        let me = Int(ProcessInfo.processInfo.processIdentifier)
+        let theirs = windowsReader.list().filter { $0["pid"] as? Int != me }
+        let focused = windowsReader.focus().window
+        guard let w = theirs.first(where: { $0["id"] as? String == focused }) ?? theirs.first,
+              let x = Wire.number(w["x"]), let y = Wire.number(w["y"]), let width = Wire.number(w["w"]),
+              let height = Wire.number(w["h"]) else {
+            return nil
+        }
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    public func pointer() -> CGPoint? {
+        Input.pointer()
+    }
+
+    public func grab(_ on: Display) throws -> Frame {
         renewBar()
-        return try capture.grab()
+        guard let id = CGDirectDisplayID(on.id) else {
+            throw AgentError.unable("no display \(on.id)")
+        }
+        return try capture.grab(id)
     }
 
     /// Have the menu bar read again once the last reading is old, for the next status line in it and the next picture,
@@ -81,7 +122,8 @@ public final class MacDesktop: Desktop {
         case "type":
             try input.type(a.string("text") ?? "")
         case "scroll":
-            input.scroll(at: at, amount: a.int("amount") ?? 0, horizontal: a.string("axis") == "h", hold: hold)
+            input.scroll(at: at, amount: Action.notches(a.int("amount") ?? 0), horizontal: a.string("axis") == "h",
+                         hold: hold)
         case "activate_app":
             try windowsReader.activate(a.string("app") ?? "")
         case "open_with":
@@ -128,8 +170,8 @@ public final class MacDesktop: Desktop {
         }
     }
 
-    public func composed(_ frame: Frame, width: Int) throws -> Frame {
-        try Picture.composed(frame, width: width, screenWidth: screen().width)
+    public func composed(_ frame: Frame, on: Display, width: Int) throws -> Frame {
+        try Picture.composed(frame, width: width, on: on)
     }
 
     public func encode(_ picture: Frame, as format: PictureFormat) throws -> [UInt8] {
@@ -144,26 +186,16 @@ public final class MacDesktop: Desktop {
         windowsReader.focus()
     }
 
-    public func elements() -> [String: Any] {
-        windowsReader.elements()
+    public func elements(on: Display) -> [String: Any] {
+        windowsReader.elements(on: on.box)
     }
 
     public func controls(x: Double, y: Double) -> [[String]] {
         windowsReader.controls(x: x, y: y)
     }
 
-    public func near(_ ask: NearAsk) -> Nearby {
-        windowsReader.near(ask)
-    }
-
-    public func screen() -> (width: Double, height: Double, scale: Double) {
-        let id = CGMainDisplayID()
-        let bounds = CGDisplayBounds(id)
-        var scale = 1.0
-        if let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 {
-            scale = Double(mode.pixelWidth) / Double(mode.width)
-        }
-        return (Double(bounds.width), Double(bounds.height), scale)
+    public func near(_ ask: NearAsk, on: Display) -> Nearby {
+        windowsReader.near(ask, on: on.box)
     }
 
     public func health() -> [String: Any] {
@@ -172,7 +204,7 @@ public final class MacDesktop: Desktop {
         return ["platform": "macOS", "apps": true, "permissions": p, "missing": missing, "missing_names": Permissions.names(missing),
                 "capturing": capture.running,
                 "capture_error": capture.failure ?? "", "keys_watched": watch?.keys ?? false, "input": "cgevent",
-                "mic": true, "dock": Self.dock(), "shortcuts": UserShortcuts.told()]
+                "mic": true, "dock": Self.dock(), "shortcuts": UserShortcuts.told(), "island": chat != nil]
     }
 
     /// The user's own shortcuts as health tells them (kalino-agent --shortcuts).
@@ -232,10 +264,10 @@ public final class MacDesktop: Desktop {
     }
 
     /// A message from the core: each of protocol/'s to the window's page; how the run stands and the words heard to the
-    /// overlay too, and what is none of them (an empty one clears it) to the overlay alone. A line of the conversation,
-    /// the providers' status and a download are the page's alone; Kalino's settings the menu bar's too (its keys, and
-    /// whether the user is heard all the time).
-    public func show(_ what: [String: Any]) {
+    /// overlay too, on the display in use (`on`), and what is none of them (an empty one clears it) to the overlay
+    /// alone. A line of the conversation, the providers' status and a download are the page's alone; Kalino's settings
+    /// the menu bar's too (its keys, and whether the user is heard all the time).
+    public func show(_ what: [String: Any], on: Display) {
         let kind = Bridge.kind(of: what)
         if kind != nil {
             chat?.take(what)
@@ -246,7 +278,7 @@ public final class MacDesktop: Desktop {
         case .chat, .providers, .download:
             return
         case .state, .caption, nil:
-            overlay.show(what)
+            overlay.show(what, on: on)
             renewBar()                                     // the line shows at once, and moves if the bar has changed
         }
     }
@@ -313,7 +345,7 @@ public final class MacDesktop: Desktop {
         }
         DispatchQueue.global(qos: .utility).async {
             let runnable = { (path: String) in FileManager.default.isExecutableFile(atPath: path) }
-            guard let theirs = App.version(of: core.program), AppBundle.later(theirs, than: mine),
+            guard let theirs = App.version(of: core.program), AppBundle.later(theirs, than: mine) == true,
                   let agent = App.agents(of: core.program).first(where: runnable) else {
                 return
             }
@@ -347,6 +379,21 @@ public final class MacDesktop: Desktop {
     }
 
     /// A page in the user's browser (a sign-in the core started); false when the Mac would not open it.
+    public func moveIsland(to top: (x: Double, y: Double)) throws -> Bool {
+        guard let chat else {
+            return false
+        }
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            chat.island.move(to: top)
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 2) == .success else {
+            throw AgentError.unable("the island did not move: the app did not answer in 2 s")
+        }
+        return true
+    }
+
     public func open(_ url: String) -> Bool {
         guard let u = URL(string: url) else {
             return false
@@ -373,6 +420,7 @@ public final class MacDesktop: Desktop {
     /// Serve, and run AppKit's loop on the main thread for the overlay and the watch on the user's hand; as the app
     /// (`start`), with its window shown and its core run (startTheCore), stopped before the app quits. Never returns.
     public func run(agent: Agent, server: HTTPServer, app start: App.Start? = nil) -> Never {
+        input.pressed = { [hand = agent.hand] in hand.pressed }    // typing heeds the user taking over
         server.start()
         Recordings.stopOnEveryEnd()                     // the screen's and the sound's recordings end before it does
         let app = NSApplication.shared
@@ -383,6 +431,7 @@ public final class MacDesktop: Desktop {
         let web = chat
         web?.inbox = agent.inbox
         web?.setUp()
+        overlay.island = web != nil
         let m = MenuBar(agent: agent, overlay: overlay, chat: web)
         web?.app = { [weak m, weak web] kind, event in
             let on = event["on"] as? Bool ?? false
@@ -397,7 +446,11 @@ public final class MacDesktop: Desktop {
                 web?.drag()
             case .permissions:
                 Permissions.open(event["open"] as? String ?? "")
-            case .hide, .minimize, .layout, .folder:   // the window's own
+            case .shortcut:
+                m?.changeKey()
+            case .unfold:
+                web?.show(true)
+            case .hide, .minimize, .layout, .folder, .fit, .key:   // the window's own, the island's; keys the Mac sees
                 break
             }
         }
@@ -434,7 +487,6 @@ public final class MacDesktop: Desktop {
             app.delegate = opened
             self.opened = opened                           // the app holds its delegate weakly
             app.mainMenu = Opened.menu(bar: m)
-            web?.show(true)                                // opened by the user: its window, at once
             startTheCore(start, told: { [weak web] in DispatchQueue.main.async { web?.tellStanding() } },
                          quit: { [weak m] in m?.quit() })
         }
@@ -447,7 +499,7 @@ public final class MacDesktop: Desktop {
         capture.follow()                                   // after the overlay exists, so it is left out
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [overlay, capture, bar] _ in
-            overlay.follow()                               // the displays changed: the main one is covered,
+            overlay.follow()                               // the displays changed: the one in use is covered,
             capture.follow()                               // and captured, afresh
             bar.stirred()
         }

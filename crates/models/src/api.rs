@@ -25,7 +25,8 @@
 //! own way (one proxy for every scheme, plain HTTP through CONNECT too); hyper would bring an async runtime, and its
 //! size, into a core that has none. HTTP/1.1 as a client speaks it is small: a request line and headers out, a status
 //! line, headers and a body framed by its length, by chunks or by the connection's end back. So it is written here,
-//! on the TLS (rustls) and the WebSocket (tungstenite) crates the voice crate brings anyway.
+//! on the TLS (rustls) and the WebSocket (tungstenite) crates the voice crate brings anyway. A WebSocket (the ChatGPT
+//! plan's Responses API, the speech APIs) opens on a connection made the same way (websocket).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -41,6 +42,10 @@ use kalino_base::exceptions::Exception;
 use kalino_base::hosts::here;
 use kalino_base::py::{str_of as said, truthy};
 use serde_json::{Map, Value};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::http::HeaderName;
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{HandshakeError, WebSocket};
 
 use crate::proxies::{self, Proxies};
 use crate::values;
@@ -724,6 +729,12 @@ fn handshake(mut s: TcpStream, host: &str) -> Result<Box<StreamOwned<ClientConne
 /// A new connection, open: TCP, through the proxy when there is one, then TLS for HTTPS. Unreached when none can be
 /// had.
 pub(crate) fn dial(way: &Way, seconds: f64) -> Result<Conn, Error> {
+    dial_as(way, seconds, false)
+}
+
+/// A connection as dial makes one; `tunneled`, a plain one through a proxy goes through a tunnel too (CONNECT), as a
+/// WebSocket's has to: a proxy passes on no plain request that asks to upgrade.
+fn dial_as(way: &Way, seconds: f64, tunneled: bool) -> Result<Conn, Error> {
     let through = !way.proxy.is_empty();
     let unreached = |why: String| {
         Error::Unreached(format!("{} could not be reached{}: {why}", way.host, if through { " through the proxy" } else { "" }))
@@ -740,6 +751,9 @@ pub(crate) fn dial(way: &Way, seconds: f64) -> Result<Conn, Error> {
         }
         Pipe::Tls(handshake(s, &way.host).map_err(unreached)?)
     } else {
+        if let Some(p) = proxy.as_ref().filter(|_| tunneled) {
+            tunnel(&mut s, way, p.login.as_deref()).map_err(|e| unreached(e.to_string()))?;
+        }
         Pipe::Plain(s)
     };
     Ok(Conn { pipe, buf: Vec::new(), at: 0 })
@@ -830,6 +844,52 @@ pub fn connect(url: &str, seconds: f64) {
     if let Ok(w) = way(url) {
         IDLING.ahead(w, seconds);
     }
+}
+
+// --------------------------------------------------------------------------------------------- the WebSockets
+
+/// A WebSocket to `url` (ws:// or wss://), on a connection of its own opened as every request's is (dial: the proxy,
+/// the system's certificates), the headers sent with the handshake in their order. `seconds` bounds the connecting and
+/// each read and write after it, as dial sets them. An HTTP answer in place of the upgrade is the API's refusal, an
+/// ApiError with its status and body; a handshake that fails otherwise is Unreached.
+pub(crate) fn websocket(url: &str, headers: &[Header], seconds: f64) -> Result<WebSocket<Conn>, Error> {
+    let at = split(url);
+    let said = at.shown();                              // what messages say of it: no key its query may hold
+    let http = match at.scheme.as_str() {
+        "wss" => format!("https{}", &url[3..]),
+        "ws" => format!("http{}", &url[2..]),
+        _ => url.to_string(),
+    };
+    let w = way(&http)?;
+    let conn = dial_as(&w, seconds, true)?;
+    let mut ask = url.into_client_request().map_err(|e| Error::Address(format!("{said}: {e}")))?;
+    for (k, v) in headers {
+        let cannot = || Error::Address(format!("a header that cannot be sent: {k}"));
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| cannot())?;
+        ask.headers_mut().insert(name, v.parse().map_err(|_| cannot())?);
+    }
+    let config = WebSocketConfig::default().max_message_size(Some(WS_MOST)).max_frame_size(Some(WS_MOST));
+    match tungstenite::client::client_with_config(ask, conn, Some(config)) {
+        Ok((ws, _)) => Ok(ws),
+        Err(HandshakeError::Failure(tungstenite::Error::Http(answer))) => {
+            let text = String::from_utf8_lossy(answer.body().as_deref().unwrap_or(&[])).into_owned();
+            Err(Error::Api(ApiError::new(answer.status().as_u16(), &text, &said)))
+        }
+        Err(e) => Err(Error::Unreached(format!("{said} could not be reached: {e}"))),
+    }
+}
+
+/// The most bytes a WebSocket message or frame from an API may hold.
+const WS_MOST: usize = 16 << 20;
+
+/// A WebSocket closed in the background: closing waits on the API's answer to it, a second at most.
+pub(crate) fn close(mut ws: WebSocket<Conn>) {
+    let _ = std::thread::Builder::new().name("close".into()).spawn(move || {
+        let _ = ws.get_ref().tcp().set_nonblocking(false);
+        ws.get_ref().set_timeout(1.0);
+        let _ = ws.close(None);
+        while ws.read().is_ok() {}
+    });
 }
 
 // --------------------------------------------------------------------------------------------- the requests
@@ -1226,6 +1286,16 @@ pub(crate) fn random() -> f64 {
     let mut b = [0u8; 8];
     let _ = getrandom::fill(&mut b);
     (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// A random (version 4) UUID, written as 8-4-4-4-12 hex digits.
+pub(crate) fn uuid() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
 fn again(status: u16, headers: &Headers) -> bool {

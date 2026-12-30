@@ -3,9 +3,9 @@
 //! A call is priced from the usage its reply reports, at the model's prices below. The ledger keeps the sum spent in a
 //! file that every process naming it shares (a run of many tasks is many processes, Python's and this core's alike:
 //! the file is the same to the byte), and refuses a call once the sum reaches the cap. The cap is 0 unless one is
-//! given: a paid call needs a sum approved for it. A model with no prices here is counted at the highest prices of its
-//! maker's here (highest), high rather than low, so the cap holds for it too; every call is refused while the file
-//! cannot be read or written.
+//! given: a paid call needs a sum approved for it. A model with no prices here is counted at the prices of the nearest
+//! model here (stand_in), so the cap holds for it too and stops near where it would; every call is refused while the
+//! file cannot be read or written.
 //!
 //! What a call may cost is set aside in the file before it is made, and corrected once it is over (counted). So calls
 //! under way at once, in one process or several, cannot pass the cap together, and one whose end is never heard (the
@@ -279,29 +279,67 @@ pub fn maker(model: &str) -> &str {
     model.split('-').next().unwrap_or("")
 }
 
-/// What `model`, which has no prices here, is counted at: the highest of each price in price_table among its maker's
-/// models, their long ones too (among all the models when none is its maker's), so its spending is counted high rather
-/// than low.
-pub fn highest(model: &str) -> Prices {
+/// The words of a model's name after its maker's that say which of its models it is (opus, astra, flash, mini, v4),
+/// with a letter in them: a version alone (6.3, 5) says nothing of what the model costs.
+fn name_words(model: &str) -> Vec<&str> {
+    model.split('-').skip(1).filter(|w| w.chars().any(char::is_alphabetic)).collect()
+}
+
+/// The model `model`, which has no prices here, is counted as (stand_in): of its maker's models in price_table (all
+/// models where none is its maker's), the one whose name shares the most words with its own (gpt-6.4-astra the
+/// astras, claude-opus-6 the Opus, deepseek-v5-flash the flash ones), the dearest of those that share as many, the
+/// first in the table of those as dear; None where none shares a word.
+pub fn nearest(model: &str) -> Option<String> {
     let table = price_table();
+    let theirs = table.iter().any(|(m, _)| maker(m) == maker(model));
+    let own = name_words(model);
+    let shared = |m: &str| { let w = name_words(m); own.iter().filter(|o| w.contains(o)).count() };
+    let mut best: Option<(usize, f64, f64, &String)> = None;
+    for (m, p) in table.iter().filter(|(m, _)| !theirs || maker(m) == maker(model)) {
+        let n = shared(m);
+        if n > 0 && best.is_none_or(|b| (n, p.output, p.input) > (b.0, b.1, b.2)) {
+            best = Some((n, p.output, p.input, m));
+        }
+    }
+    best.map(|b| b.3.clone())
+}
+
+/// What `model`, which has no prices here, is counted at: its nearest model's prices (nearest), long ones and all, so
+/// its spending is counted near what it most likely costs; with no model near it, the highest of each standard price
+/// among its maker's models (among all the models when none is its maker's), so that the cap holds. Until 12-28 it was
+/// the highest of every price, long-context ones too: an unpriced GPT counted at gpt-5.5-pro's long prices, $60 and
+/// $270 a million tokens, and a capped run stopped ten times before its cap.
+pub fn stand_in(model: &str) -> Prices {
+    let table = price_table();
+    if let Some(near) = nearest(model) {
+        return table.into_iter().find(|(m, _)| *m == near).map(|(_, p)| p).expect("a model of the table");
+    }
     let theirs = table.iter().any(|(m, _)| maker(m) == maker(model));
     let mut top = Prices::new(0.0, 0.0, 0.0, 0.0);
     for (_, p) in table.iter().filter(|(m, _)| !theirs || maker(m) == maker(model)) {
-        for p in std::iter::once(p).chain(p.long.as_deref()) {
-            top.input = top.input.max(p.input);
-            top.output = top.output.max(p.output);
-            top.cache_write = top.cache_write.max(p.cache_write);
-            top.cache_read = top.cache_read.max(p.cache_read);
-        }
+        top.input = top.input.max(p.input);
+        top.output = top.output.max(p.output);
+        top.cache_write = top.cache_write.max(p.cache_write);
+        top.cache_read = top.cache_read.max(p.cache_read);
     }
     top
 }
 
+/// What the user hears of a paid model Kalino has no prices for: whose prices its spending is counted at (stand_in).
+pub fn unpriced_line(model: &str) -> String {
+    match nearest(model) {
+        Some(like) => tr("Kalino has no prices for {model}, so its spending is counted at the prices of {like}",
+                         &[("model", model), ("like", &like)]),
+        None => tr("Kalino has no prices for {model}; spending is counted at the highest known prices, so actual costs \
+                    are likely lower", &[("model", model)]),
+    }
+}
+
 /// US dollars for one request, from the usage its reply reports, at `prices` (the model's in price_table when not
-/// given, the highest of its maker's when it has none there).
+/// given, its stand-in's when it has none there).
 pub fn cost(model: &str, input_tokens: i64, output_tokens: i64, cache_write: i64, cache_read: i64,
             prices: Option<&Prices>) -> f64 {
-    let mut p = prices.cloned().or_else(|| prices_of(model)).unwrap_or_else(|| highest(model));
+    let mut p = prices.cloned().or_else(|| prices_of(model)).unwrap_or_else(|| stand_in(model));
     if p.over != 0 && input_tokens + cache_write + cache_read > p.over {
         if let Some(long) = p.long.take() {
             p = *long;

@@ -9,6 +9,30 @@ use kalino_base::protocol::{Effect, Event};
 use serde_json::Value;
 use std::fmt;
 
+/// How Python's core put a step that waits for the user's yes to them (its line in the languages file); this one asks
+/// it as machine::ASK says (asked_now).
+const ASKED_THEN: &str =
+    "This step needs your yes: {why}. Say yes and I will do it, or do it yourself and tell me what is next.";
+/// The same in English as the record reads after tests/rust/renamed.rs.
+const ASKED_THEN_RENAMED: &str = "This step needs confirmation: {why}. Say yes to run it, or do it yourself and say what is next.";
+
+/// A line of Python's with each question about a yes asked as this core asks it, in the language in use.
+pub fn asked_now(text: &str) -> String {
+    let mut out = text.to_string();
+    let mut said: Vec<String> = kalino_base::lang::languages().iter()
+        .map(|code| kalino_wire::lang::tr_in(code, ASKED_THEN, &[])).collect();
+    said.push(ASKED_THEN_RENAMED.into());
+    for line in &said {
+        let Some((start, end)) = line.split_once("{why}") else { continue };
+        while let Some(i) = out.find(start) {
+            let Some(j) = out[i..].find(end).map(|j| i + j) else { break };
+            let why = out[i + start.len()..j].to_string();
+            out.replace_range(i..j + end.len(), &kalino_base::lang::tr(machine::ASK, &[("why", &why)]));
+        }
+    }
+    out
+}
+
 /// One event, and the effects Python's core gave back for it, each as Python's wire writes it.
 #[derive(Clone, Debug)]
 pub struct Exchange {
@@ -98,13 +122,14 @@ impl fmt::Display for Difference {
     }
 }
 
-/// The session's events through a core, each one's effects compared with Python's: how many events went alike, or
-/// the first difference.
+/// The session's events through a core, each one's effects compared with Python's (its questions about a yes asked as
+/// this core asks them: asked_now): how many events went alike, or the first difference.
 pub fn replay(s: &Session, core: &mut impl Core) -> Result<usize, Difference> {
     for (i, x) in s.steps.iter().enumerate() {
         let got: Vec<String> = core.handle(&x.event).iter().map(Effect::encode).collect();
-        if got != x.effects {
-            return Err(Difference { session: s.name.clone(), step: i, event: x.line.clone(), want: x.effects.clone(), got });
+        let want: Vec<String> = x.effects.iter().map(|e| asked_now(e)).collect();
+        if got != want {
+            return Err(Difference { session: s.name.clone(), step: i, event: x.line.clone(), want, got });
         }
     }
     Ok(s.steps.len())

@@ -199,18 +199,16 @@ impl Ear {
         self.tell();
     }
 
-    /// The user tapped to be heard or not (the trigger key, the tray icon): once, they are heard, or no longer when they
-    /// were, all the time or for this request; twice quickly, all the time. Whether "always" was turned on or off by
-    /// it, for the setting to be kept (None: it stays as it was).
-    pub fn tapped(&self, twice: bool) -> Option<bool> {
-        let always = self.always();
-        if twice || always {
-            self.set_always(twice);
-            self.set_listening(false);
-            return Some(twice);
+    /// The user tapped to be heard or not (the trigger key, the tray icon), as on a Mac: once, the user's own switch
+    /// (listen), heard now where nothing was heard, else nothing heard at all; twice quickly, heard all the time (the
+    /// setting). Whether it was twice, for the setting to be kept.
+    pub fn tapped(&self, twice: bool) -> bool {
+        if twice {
+            self.set_always(true);
+        } else {
+            self.listen(!self.hears());
         }
-        self.set_listening(!self.listening());
-        None
+        twice
     }
 
     /// Whether any sound reaches the host now, for whatever reason: what `pass` lets through, and what the window's
@@ -267,7 +265,8 @@ impl CoreState {
 
 /// What the tray icon shows, from where things stand: whether the user is heard (asked to be, or always), whether a
 /// core is connected (it listens on /mic), and the core's last status (/show): its line, in the user's language, and
-/// its state, the line's id (CoreState). As the Mac agent's MenuState (client/mac/Sources/KalinoCore/TriggerKey.swift).
+/// its state, the line's id (CoreState); and the later version the core's update names (bridge::newer), empty while
+/// it names none. As the Mac agent's MenuState (client/mac/Sources/KalinoCore/TriggerKey.swift).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuState {
     pub listening: bool,
@@ -275,12 +274,13 @@ pub struct MenuState {
     pub connected: bool,
     pub status: String,
     pub state: String,
+    pub newer: String,
 }
 
 impl MenuState {
     pub fn new(listening: bool, always: bool, connected: bool, status: &str, state: &str) -> MenuState {
         MenuState { listening, always, connected, state: state.into(),
-                    status: if CoreState::idle(state) { String::new() } else { status.into() } }
+                    status: if CoreState::idle(state) { String::new() } else { status.into() }, newer: String::new() }
     }
 
     pub fn hears(&self) -> bool {
@@ -329,8 +329,13 @@ impl MenuState {
         [core, heard, self.status.clone()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(&t(", "))
     }
 
-    pub fn listen_title(&self) -> String {
-        lang::tr(if self.hears() { "Stop listening" } else { "Start listening" }, &[])
+    /// The menu's item that updates Kalino: to the later version the core names, else a look for one.
+    pub fn update_title(&self) -> String {
+        if self.newer.is_empty() {
+            lang::tr("Check for updates", &[])
+        } else {
+            lang::tr("Update to {version}", &[("version", &self.newer)])
+        }
     }
 
     pub fn dict(&self) -> Json {
@@ -343,14 +348,74 @@ impl MenuState {
 /// The key the user taps to start and stop being heard, decided from the key events alone (the low-level keyboard
 /// hook hands them over): a modifier tapped alone (pressed and let go within TAP seconds, no other key down
 /// meanwhile) or an ordinary key (an F-key, the menu key) pressed with no modifier held; tapped again within AGAIN
-/// seconds, twice. Codes are Windows' virtual-key codes as the hook reports them, left and right apart.
+/// seconds, twice. Or a combination (Chord), such as Ctrl+Alt+M: each press starts or stops being heard, and its key
+/// is the shortcut's alone (Outcome::Chord, Swallowed), not the app's in front. Codes are Windows' virtual-key codes as
+/// the hook reports them, left and right apart. As the Mac's (client/mac/Sources/KalinoCore/TriggerKey.swift), with
+/// its timings.
 pub struct TriggerKey {
     pub codes: HashSet<u16>,
-    /// The next key pressed is captured instead of acting.
+    pub chord: Option<Chord>,
+    /// The next key pressed is captured instead of acting: a modifier tapped alone, or a key with the modifiers held.
     pub capturing: bool,
     held: HashSet<u16>,
     down: Option<(u16, f64)>,       // a trigger modifier held down alone, and since when
+    alone: Option<u16>,             // while capturing, the modifier pressed with no other key since
+    chorded: bool,                  // the chord's key is down, pressed as the chord
     taps: Taps,
+}
+
+/// A combination: modifiers held, each named by its kind (left and right alike: MODIFIERS), then one other key
+/// pressed. Kept as the shortcut's codes are, the modifiers first in MODIFIERS' order, its key last; one code alone is
+/// a key tapped alone, as before there were combinations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chord {
+    pub mods: Vec<u16>,
+    pub key: u16,
+}
+
+/// The kinds of modifier, as a combination names and writes them: Ctrl, Alt, Shift, Win.
+pub const MODIFIERS: [u16; 4] = [0x11, 0x12, 0x10, 0x5B];
+
+/// The kind of modifier a key is (MODIFIERS), left and right alike; None for any other key.
+pub fn modifier_kind(vk: u16) -> Option<u16> {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => Some(0x10),
+        0x11 | 0xA2 | 0xA3 => Some(0x11),
+        0x12 | 0xA4 | 0xA5 => Some(0x12),
+        0x5B | 0x5C => Some(0x5B),
+        _ => None,
+    }
+}
+
+/// The kinds of the modifiers among `keys`, in MODIFIERS' order.
+fn kinds(keys: impl Iterator<Item = u16>) -> Vec<u16> {
+    let held: HashSet<u16> = keys.filter_map(modifier_kind).collect();
+    MODIFIERS.iter().copied().filter(|m| held.contains(m)).collect()
+}
+
+impl Chord {
+    /// The combination the shortcut's codes are: modifier kinds, then one other key; None for a key tapped alone.
+    pub fn of(codes: &[u16]) -> Option<Chord> {
+        let (key, mods) = codes.split_last()?;
+        let named = !mods.is_empty() && mods.iter().all(|&m| MODIFIERS.contains(&m)) && kinds(mods.iter().copied()) == mods;
+        (named && modifier_kind(*key).is_none()).then(|| Chord { mods: mods.to_vec(), key: *key })
+    }
+
+    /// Whether it types text: Shift alone with a key typing needs (a capital, a sign).
+    pub fn types(&self) -> bool {
+        self.mods == [0x10] && TriggerKey::typing(self.key)
+    }
+
+    /// Its codes, as the shortcut keeps them.
+    pub fn codes(&self) -> Vec<u16> {
+        self.mods.iter().copied().chain(std::iter::once(self.key)).collect()
+    }
+
+    /// Its name as Windows writes a shortcut, in the user's language: Ctrl+Alt+M.
+    pub fn name(&self) -> String {
+        self.mods.iter().map(|&m| if m == 0x5B { lang::tr("Win", &[]) } else { keys::display_name(m) })
+            .chain(std::iter::once(keys::display_name(self.key))).collect::<Vec<_>>().join("+")
+    }
 }
 
 pub const TAP: f64 = 0.45;
@@ -368,8 +433,12 @@ pub enum Outcome {
     Fired,
     /// Tapped again right after: be heard all the time.
     Twice,
-    /// The key pressed while capturing, to be the trigger from now on.
-    Captured(u16),
+    /// The keys pressed while capturing, to be the trigger from now on: a key alone, or a combination's (Chord).
+    Captured(Vec<u16>),
+    /// The combination pressed: start or stop being heard; its key is not the app's.
+    Chord,
+    /// The combination's key, repeated or let go: not the app's either.
+    Swallowed,
 }
 
 /// Taps on one thing (the trigger key, the tray icon), each told apart from two in a row.
@@ -389,8 +458,17 @@ impl Taps {
 
 impl TriggerKey {
     pub fn new(codes: &[u16]) -> TriggerKey {
-        TriggerKey { codes: codes.iter().copied().collect(), capturing: false, held: HashSet::new(), down: None,
-                     taps: Taps::default() }
+        let mut t = TriggerKey { codes: HashSet::new(), chord: None, capturing: false, held: HashSet::new(), down: None,
+                                 alone: None, chorded: false, taps: Taps::default() };
+        t.set(codes);
+        t
+    }
+
+    /// The shortcut from now on: its codes as kept (Chord::of).
+    pub fn set(&mut self, codes: &[u16]) {
+        self.chord = Chord::of(codes);
+        self.codes = if self.chord.is_some() { HashSet::new() } else { codes.iter().copied().collect() };
+        self.chorded = false;
     }
 
     /// Keys typing needs, which make a poor trigger: letters, digits and signs, and the keys around them.
@@ -403,15 +481,37 @@ impl TriggerKey {
         self.held.contains(&vk)
     }
 
+    /// The keys held whose release went unseen, let go: those `down` (the system's own state of a key) says are up.
+    /// A key let go on the lock screen or the sign-in screen never comes up here, and held still it would keep every
+    /// tap from being one alone.
+    pub fn let_go(&mut self, down: impl Fn(u16) -> bool) {
+        self.held.retain(|&vk| down(vk));
+    }
+
     pub fn key_down(&mut self, vk: u16, at: f64) -> Outcome {
         let repeat = !self.held.insert(vk);
         if self.capturing {
             if repeat {
                 return Outcome::Mine;
             }
+            if keys::is_modifier_vk(vk) {               // a combination may follow; let go alone, it is the shortcut
+                self.alone = (self.held.len() == 1).then_some(vk);
+                return Outcome::Mine;
+            }
             self.capturing = false;
             self.down = None;
-            return Outcome::Captured(vk);
+            self.alone = None;
+            let mods = kinds(self.held.iter().copied().filter(|&k| k != vk));
+            return Outcome::Captured(mods.into_iter().chain(std::iter::once(vk)).collect());
+        }
+        if let Some(chord) = self.chord.as_ref().filter(|c| c.key == vk) {
+            if repeat {
+                return if self.chorded { Outcome::Swallowed } else { Outcome::None };
+            }
+            if kinds(self.held.iter().copied().filter(|&k| k != vk)) == chord.mods {
+                self.chorded = true;
+                return Outcome::Chord;
+            }
         }
         let mine = self.codes.contains(&vk);
         if keys::is_modifier_vk(vk) {
@@ -435,7 +535,16 @@ impl TriggerKey {
     pub fn key_up(&mut self, vk: u16, at: f64) -> Outcome {
         self.held.remove(&vk);
         if self.capturing {
+            if self.alone == Some(vk) {
+                self.capturing = false;
+                self.alone = None;
+                return Outcome::Captured(vec![vk]);
+            }
             return Outcome::Mine;
+        }
+        if self.chorded && self.chord.as_ref().is_some_and(|c| c.key == vk) {
+            self.chorded = false;
+            return Outcome::Swallowed;
         }
         if !self.codes.contains(&vk) {
             return Outcome::None;

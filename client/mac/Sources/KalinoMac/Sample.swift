@@ -115,8 +115,8 @@ public enum Sample {
     /// Menu bars one under the other, each with the icon in it and the status line where there is room for it.
     private static func bars() -> NSView {
         let click = Lang.tr("{did} “{name}”", ["did": Lang.tr("Click"), "name": Lang.tr("Stop listening")])
-        let long = Lang.tr("Writing what to type: {lines} lines so far. What you say meanwhile I'll take once this "
-                           + "step is done.", ["lines": "12"])
+        let long = Lang.tr("Writing text to type: {lines} lines so far. Anything said meanwhile is handled after this "
+                           + "step.", ["lines": "12"])
         let acting = { (label: String) in
             ["state": CoreState.acting.rawValue, "status": Lang.tr("Acting"), "label": label] as [String: Any]
         }
@@ -196,7 +196,7 @@ public enum Sample {
     /// hint from the menu bar with none.
     private static func overlays() -> NSView {
         let heard = { (words: String) in [["caption": words]] as [[String: Any]] }
-        let long = Lang.tr("Tap {keys} to start speaking and again to stop, twice quickly to be heard all the time",
+        let long = Lang.tr("Press {keys} to start speaking and again to stop; double-press to listen continuously",
                            ["keys": TriggerKey.name(TriggerKey.rightCommand)])
         let small = NSSize(width: 900, height: 150)
         return stacked([

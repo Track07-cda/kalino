@@ -9,6 +9,8 @@ import Foundation
 public enum Controls {
     public static let most = 150
     public static let budget = 0.08
+    /// The longest an answer waits for its reading (Readings), whatever app is in front.
+    public static let longest = 1.0
     /// The elements a reading visits at most: far more than it keeps, so its budget is what stops a long one.
     public static let visits = 3000
     /// The roles of the elements that act: shown when they have a label or a value. Any other element is shown by its
@@ -135,5 +137,63 @@ public final class Refs<Node> {
     /// The control `ref` names, while it is known.
     public func node(_ ref: String) -> Node? {
         lock.withLock { known[ref]?.node }
+    }
+}
+
+/// The readings of the controls (the list beside a picture, /elements, /near, /element), each on a thread of its own
+/// and waited for at most a cap from its start: an app that answers Accessibility late or never (a file dialog in
+/// front, 12-28: a look took 23 s) holds up no answer longer, which then goes without the reading. While one still runs
+/// no other begins (nil at once), so readings of an app that hangs never pile up. From any thread.
+public final class Readings {
+    private let lock = NSLock()
+    private var going = false
+
+    public init() {}
+
+    /// `read` begun on a thread of its own; nil while another is still going.
+    public func begin<T>(_ read: @escaping () -> T) -> Reading<T>? {
+        let free = lock.withLock { () -> Bool in
+            guard !going else {
+                return false
+            }
+            going = true
+            return true
+        }
+        guard free else {
+            return nil
+        }
+        let r = Reading<T>()
+        Thread { [self] in
+            let found = read()
+            lock.withLock { going = false }
+            r.finish(found)
+        }.start()
+        return r
+    }
+}
+
+/// A reading begun (Readings.begin), and what it read once it has.
+public final class Reading<T> {
+    private let done = DispatchGroup()
+    private let lock = NSLock()
+    private var found: T?
+    public let start = monotonic()
+
+    init() {
+        done.enter()
+    }
+
+    func finish(_ value: T) {
+        lock.withLock { found = value }
+        done.leave()
+    }
+
+    /// What it read, waited for until `cap` seconds after it began at most; nil when it had not read it by then (it
+    /// goes on to its end, and no other reading begins meanwhile).
+    public func wait(cap: Double) -> T? {
+        guard done.wait(timeout: .now() + max(0, start + cap - monotonic())) == .success else {
+            return nil
+        }
+        return lock.withLock { found }
     }
 }

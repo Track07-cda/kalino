@@ -11,17 +11,18 @@
 //! own. A reply with no call is the model's last word to the user. The rest is every hosted planner's (hosted).
 
 use crate::brief::{closer, control_of, draw, folded, identity, shortcuts_said, int_of, number, open_app, open_app_tool,
-                   own_tools, point_at, stay_quiet_tool, typed_into, waited, Failed, Machine, Tool, ALONGSIDE_TEXT,
-                   BATCH_TEXT, COLLAPSED, CONTROL_TEXT, LOOK_FIRST, ROLE_TEXT, SPEECH_TEXT, TYPE_CONTROL_TEXT,
-                   UNTIL_TEXT, WATCH_TEXT};
+                   move_island, move_island_tool, own_tools, point_at, stay_quiet_tool, switch_display,
+                   switch_display_tool, typed_into, waited,
+                   Failed, Labels, Machine, Tool, ALONGSIDE_TEXT, BATCH_TEXT, COLLAPSED, CONTROL_TEXT, LOOK_FIRST,
+                   ROLE_TEXT, SPEECH_TEXT, TYPE_CONTROL_TEXT, UNTIL_TEXT, WATCH_TEXT};
 use crate::brief::as_action;
 use crate::hosted::{decided, Context, Exchange, Format, ReadsActs, Settings, ToolCall};
-use kalino_base::protocol::{named_as, Decision, Json, Observation, Step, CONTROL, ROLE, UNTIL};
+use kalino_base::protocol::{named_as, Decision, Json, Observation, Step, ACT_KINDS, CONTROL, EFFECT, ROLE, UNTIL};
 use kalino_base::{keys, py};
 use kalino_models::reply::{Asked, Client, Error, Piece, Reply, LEAST};
 use kalino_wire::action::MOST_NOTCHES;
 use serde_json::{json, Map, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 fn int() -> Value {
@@ -45,6 +46,17 @@ pub const NAME_TEXT: &str = "the text or label of what is clicked, as the screen
 /// act's line asks for them after the name (act_asks); an act click that names what it clicks and leaves them out runs
 /// all the same (lacking).
 pub const BY_NAME_TEXT: &str = "null when what is clicked is known only by its name";
+/// What an action's effect field says: the kind of act it does that the user is asked about before it runs (judge's
+/// ACT_KINDS), "" for none.
+pub const ACT_MARK_TEXT: &str = "\"send\" when this very action sends or posts something for other people (the \
+    click or key that sends a message, a post, a reply), \"delete\" when it deletes something, \"pay\" when it pays or \
+    buys; \"\" for anything else, such as opening a menu, a dialog or a date picker on the way. The user is asked \
+    before a marked action runs, and only then";
+
+fn act_mark() -> Value {
+    let kinds: Vec<&str> = std::iter::once("").chain(ACT_KINDS.iter().copied()).collect();
+    json!({"type": "string", "enum": kinds, "description": ACT_MARK_TEXT})
+}
 
 /// What a scroll does, as its function and act's line on it say: its amount counts notches of the mouse wheel, at most
 /// the agents' MOST_NOTCHES of them.
@@ -103,7 +115,7 @@ fn screen_actions_alone() -> Vec<Tool> {
             "x": int(), "y": int(), "button": {"type": "string", "enum": BUTTONS},
             "count": {"type": "integer", "enum": [1, 2, 3]},
             "hold": {"type": "string", "description": "keys held down during the click, e.g. \"ctrl\"; \"\" for none"},
-            "name": {"type": "string", "description": NAME_TEXT}}) },
+            "name": {"type": "string", "description": NAME_TEXT}, EFFECT: act_mark()}) },
         Tool { name: "drag", text: "Press the left button at one point, move to another and release it.",
                args: json!({"x1": int(), "y1": int(), "x2": int(), "y2": int()}) },
         Tool { name: "draw", text: "Press the left button at the first point, move through the others in order and release \
@@ -113,9 +125,10 @@ fn screen_actions_alone() -> Vec<Tool> {
         Tool { name: "move", text: "Move the pointer to a point.", args: json!({"x": int(), "y": int()}) },
         Tool { name: "scroll", text: scroll_text(), args: json!({
             "x": int(), "y": int(), "direction": {"type": "string", "enum": ["up", "down", "left", "right"]}, "amount": int()}) },
-        Tool { name: "type", text: "Type text with the keyboard.", args: json!({"text": {"type": "string"}}) },
+        Tool { name: "type", text: "Type text with the keyboard.",
+               args: json!({"text": {"type": "string"}, EFFECT: act_mark()}) },
         Tool { name: "key", text: "Press a key or a combination of keys, e.g. \"enter\", \"ctrl+s\".",
-               args: json!({"keys": {"type": "string"}}) },
+               args: json!({"keys": {"type": "string"}, EFFECT: act_mark()}) },
         Tool { name: "wait", text: "Wait some seconds.", args: json!({"seconds": {"type": "number"}}) },
     ]
 }
@@ -160,7 +173,7 @@ pub const ACT_ABOUT: &str = "Carry out actions on the computer.";
 /// The actions act takes on `machine`: the screen's, and opening an app where its agent opens apps by name.
 fn act_actions(machine: &Machine) -> Vec<Tool> {
     let mut out = screen_actions(machine.controls);
-    out.extend(own_tools(machine, false));
+    out.extend(own_tools(machine, false, 0).into_iter().filter(|t| t.name == open_app_tool().name));
     out
 }
 
@@ -198,6 +211,39 @@ fn told_unnamed(conversation: &[Value]) -> bool {
 /// How an action of act that lacks what it needs is said to, before the fields it lacks (act_item).
 fn lacks(name: &str) -> String {
     format!("({name}) lacks ")
+}
+
+/// An act click that would be turned away for lacking its name (`names`, act_needs: no name field, nor a control by
+/// its number) is named after the control under its point in the screenshot (Labels::at): it goes as one that names
+/// what it clicks, checked against the screen. Turned away, it cost a request of its own, shown to the user as a wait:
+/// in the replies kept of 40 runs on the user's Mac (12-21 to 12-26) and one on Linux (12-28), 49 of the 52 waits of no
+/// seconds were a reply turned away for such a click, none a wait the model asked for; 22 of the 49 clicks were on a
+/// browser's address bar or tabs. A click at a point no such control holds is turned away as before; once the model
+/// has been told, a click that names nothing goes as one. True where it was named.
+fn name_click(a: &mut Json, names: bool, labels: &Labels) -> bool {
+    if !names || a.get("action").and_then(Value::as_str) != Some("click")
+        || lacking("click", a, vec!["name".into()]).is_empty() {
+        return false;
+    }
+    let Some(label) = labels.at(a.get("x"), a.get("y")).map(str::to_string) else { return false };
+    a.insert("name".into(), json!(label));
+    true
+}
+
+/// A reply with each act click that names nothing named after the control under its point (name_click, `names`), the
+/// arguments of its call written again where one was: the next request answers the click as it ran (OK). A chat API's
+/// own message of the reply goes back as the model wrote it.
+pub fn name_clicks(reply: &mut [Value], names: bool, labels: &Labels) {
+    for item in reply.iter_mut().filter(|i| i["type"] == "function_call" && i["name"] == ACT) {
+        let Some(Ok(Value::Object(mut args))) = item.get("arguments").and_then(Value::as_str).map(serde_json::from_str)
+        else { continue };
+        let Some(Value::Array(actions)) = args.get_mut("actions") else { continue };
+        let named = actions.iter_mut().filter_map(Value::as_object_mut)
+            .fold(false, |n, a| name_click(a, names, labels) || n);
+        if named {
+            item["arguments"] = json!(Value::Object(args).to_string());
+        }
+    }
 }
 
 /// What the model hears with an act click that names nothing, once it ran: how such a click goes, beside one that
@@ -271,7 +317,8 @@ fn needs(name: &str) -> Option<Vec<String>> {
         "zoom" => ZOOM,
         ACT => &["actions"],
         _ => {
-            let own = [open_app_tool(), stay_quiet_tool()].into_iter().find(|t| t.name == name)?;
+            let own = [open_app_tool(), stay_quiet_tool(), switch_display_tool(), move_island_tool()].into_iter()
+                .find(|t| t.name == name)?;
             return Some(own.args.as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default());
         }
     };
@@ -453,8 +500,24 @@ fn step(kind: &str, args: Json) -> Step {
     Step { kind: kind.into(), args, ..Step::default() }
 }
 
-/// One call as the steps it runs; none for one that changes nothing on the screen (zoom).
+/// One call as the steps it runs; none for one that changes nothing on the screen (zoom). Each click, key and typing
+/// carries the act the model marked the call with, "" for none: the mark alone says whether it waits for the user's yes
+/// (judge's refuse), whatever its words.
 fn steps(name: &str, a: &Json, sx: f64, sy: f64, width: f64, height: f64) -> Result<Vec<Step>, Failed> {
+    let mut out = unmarked_steps(name, a, sx, sy, width, height)?;
+    let act = a.get(EFFECT).and_then(Value::as_str).filter(|k| ACT_KINDS.contains(k)).unwrap_or("");
+    for s in &mut out {
+        if MARKED.contains(&s.kind.as_str()) {
+            s.args.insert(EFFECT.into(), json!(act));
+        }
+    }
+    Ok(out)
+}
+
+/// The steps that carry the model's mark.
+const MARKED: [&str; 3] = ["click", "keys", "type"];
+
+fn unmarked_steps(name: &str, a: &Json, sx: f64, sy: f64, width: f64, height: f64) -> Result<Vec<Step>, Failed> {
     let point = |kx: &str, ky: &str| -> Result<Json, Failed> {
         if !a.contains_key(kx) || !a.contains_key(ky) {
             return Ok(Json::new());
@@ -504,6 +567,8 @@ fn steps(name: &str, a: &Json, sx: f64, sy: f64, width: f64, height: f64) -> Res
                                                       json!(keys::combo(&a.get("keys").map_or(String::new(), py::str_of))))]))],
         "wait" => vec![step("wait", waited(a.get("seconds"), a.get(UNTIL), a.get(ROLE)))],
         _ if name == open_app_tool().name => open_app(a).into_iter().collect(),
+        _ if name == switch_display_tool().name => switch_display(a).into_iter().collect(),
+        _ if name == move_island_tool().name => move_island(a).into_iter().collect(),
         _ => vec![],
     })
 }
@@ -543,7 +608,7 @@ fn collapsed(items: &[Value]) -> Vec<Value> {
 /// started over is told again, once. A reply is answered as it was read, before the next plan; the actions since the
 /// model last spoke (hosted's run) read the earlier replies again as the latest is read.
 pub struct ChatGPT {
-    pub most: usize,
+    most: AtomicUsize,
     names: AtomicBool,
 }
 
@@ -555,7 +620,12 @@ pub const ChatGPT: ChatGPT = ChatGPT::new(ACT_MOST);
 impl ChatGPT {
     /// The format with act calls of 1 to `most` actions, a click's name needed until the model is told it lacked one.
     pub const fn new(most: usize) -> ChatGPT {
-        ChatGPT { most, names: AtomicBool::new(true) }
+        ChatGPT { most: AtomicUsize::new(most), names: AtomicBool::new(true) }
+    }
+
+    /// The most actions an act call takes (the setting steps), as it is now (set_most).
+    pub fn most(&self) -> usize {
+        self.most.load(Ordering::SeqCst)
     }
 
     /// Whether the reply asked for last is read with a click's name needed (act_needs).
@@ -565,16 +635,20 @@ impl ChatGPT {
 
     /// The functions a request gives: the screen's actions each a function of its own, or with Settings.act all in act
     /// (opening an app one of them); the closer look, and our own calls.
-    fn listed(&self, s: &Settings) -> Vec<Value> {
-        let mut out = if s.act { vec![act_function_of(&s.machine, self.most), zoom()] }
+    fn listed(&self, s: &Settings, displays: usize) -> Vec<Value> {
+        let mut out = if s.act { vec![act_function_of(&s.machine, self.most()), zoom()] }
             else { functions(s.machine.controls) };
-        out.extend(own_tools(&s.machine, s.spoken).iter().filter(|t| !s.act || t.name != open_app_tool().name)
+        out.extend(own_tools(&s.machine, s.spoken, displays).iter().filter(|t| !s.act || t.name != open_app_tool().name)
             .map(|t| function(t.name, t.text, t.args.clone())));
         out
     }
 }
 
 impl Format for ChatGPT {
+    fn set_most(&self, most: usize) {
+        self.most.store(most, Ordering::SeqCst);
+    }
+
     /// A plan's replies are read with an act click's name needed until its conversation holds the answer that one
     /// lacked it (told_unnamed).
     fn before_asking(&self, conversation: &[Value]) {
@@ -593,8 +667,8 @@ impl Format for ChatGPT {
         a.insert("instructions".into(), json!(chatgpt_system(c.today, c.size.0, c.size.1, c.s.spoken, &c.s.machine,
                                                              c.s.alongside, &c.s.runs_on, c.s.act)));
         a.insert("items".into(), Value::Array(conversation));
-        a.insert("tools".into(), Value::Array(self.listed(c.s)));
-        a.insert("effort".into(), json!(if c.s.think == "off" { LEAST } else { &c.s.effort }));
+        a.insert("tools".into(), Value::Array(self.listed(c.s, c.displays)));
+        a.insert("effort".into(), json!(if c.s.think == "off" { LEAST } else { c.effort }));
         a
     }
 
@@ -608,11 +682,11 @@ impl Format for ChatGPT {
     }
 
     fn calls(&self, reply: &[Value]) -> Vec<ToolCall> {
-        calls_of(reply, self.most, self.names())
+        calls_of(reply, self.most(), self.names())
     }
 
     fn decide(&self, reply: &[Value], sx: f64, sy: f64, width: f64, height: f64) -> Result<Decision, Failed> {
-        decision_of(reply, self.most, self.names(), sx, sy, width, height)
+        decision_of(reply, self.most(), self.names(), sx, sy, width, height)
     }
 
     fn parts(&self, c: &ToolCall) -> usize {
@@ -632,7 +706,7 @@ impl Format for ChatGPT {
     fn closer(&self, reply: &[Value], obs: &Observation, sent: (u32, u32), width: usize) -> Result<Vec<Value>, Failed> {
         let (mut out, mut seen) = (Vec::new(), Vec::new());
         let mut answered: Option<Json> = None;
-        for c in calls_of(reply, self.most, self.names()) {
+        for c in calls_of(reply, self.most(), self.names()) {
             if of_act(&c) {
                 if answered.as_ref() == Some(&c.raw) {
                     continue;
@@ -690,14 +764,19 @@ impl Format for ChatGPT {
         let mut a = Asked::new();
         a.insert("instructions".into(), json!("Answer the question."));
         a.insert("effort".into(), json!(LEAST));
-        a.insert("tools".into(), Value::Array(self.listed(c.s)));
+        a.insert("tools".into(), Value::Array(self.listed(c.s, c.displays)));
         a.insert("items".into(), json!([user(content)]));
         client.send(&a, None, None)
     }
 
     /// With act, each of its actions as soon as it is whole (ActReader).
-    fn act_reader(&self, s: &Settings, sx: f64, sy: f64, width: f64, height: f64) -> Option<Box<dyn ReadsActs>> {
-        s.act.then(|| Box::new(ActReader::new(self.most, self.names(), (sx, sy, width, height))) as Box<dyn ReadsActs>)
+    fn act_reader(&self, s: &Settings, labels: &Labels) -> Option<Box<dyn ReadsActs>> {
+        s.act.then(|| Box::new(ActReader::new(self.most(), self.names(), labels.scale()).naming(labels.clone()))
+                       as Box<dyn ReadsActs>)
+    }
+
+    fn name_clicks(&self, reply: &mut [Value], labels: &Labels) {
+        name_clicks(reply, self.names(), labels);
     }
 
     /// For good, as folding only grows: the screenshots go out of memory too.
@@ -727,6 +806,8 @@ pub struct ActReader {
     /// a click's name needed (act_needs)
     names: bool,
     scale: (f64, f64, f64, f64),
+    /// what a click at a point that names nothing is named after (name_click)
+    labels: Labels,
     words: String,
     /// each call by its place: its name once told, its arguments as they came, and how far they are scanned
     calls: Vec<Called>,
@@ -840,7 +921,14 @@ impl Scan {
 
 impl ActReader {
     pub fn new(most: usize, names: bool, scale: (f64, f64, f64, f64)) -> ActReader {
-        ActReader { most, names, scale, words: String::new(), calls: Vec::new(), at: 0, n: 0, told: 0, done: false }
+        ActReader { most, names, scale, labels: Labels::default(), words: String::new(), calls: Vec::new(), at: 0, n: 0,
+                    told: 0, done: false }
+    }
+
+    /// The reader with a click at a point that names nothing named after the control under it (name_click), as the
+    /// whole reply's is.
+    pub fn naming(self, labels: Labels) -> ActReader {
+        ActReader { labels, ..self }
     }
 
     fn call(&mut self, at: usize) -> &mut Called {
@@ -853,10 +941,13 @@ impl ActReader {
     /// Action `text` (the JSON of the reply's next one), the `k`th of its call: its step, none for one that makes no
     /// step, or why not.
     fn action(&mut self, k: usize, text: &str) -> Option<Result<Step, String>> {
-        let item: Value = match serde_json::from_str(text) {
+        let mut item: Value = match serde_json::from_str(text) {
             Ok(v) => v,
             Err(_) => return Some(Err(format!("Action {k} of this call is not a JSON object"))),
         };
+        if let Some(a) = item.as_object_mut() {
+            name_click(a, self.names, &self.labels);
+        }
         let (name, args) = match act_item(k, &item, self.names) {
             Ok(got) => got,
             Err(why) => return Some(Err(why)),

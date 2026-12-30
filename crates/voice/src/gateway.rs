@@ -24,8 +24,8 @@
 
 use crate::asr::{Failed, Spoken};
 use crate::echo::Canceller;
-use crate::endpoint::{Endpointer, Judge, HOLD, THETA};
-use crate::listen::PAUSE;
+use crate::endpoint::{Endpointer, Judge, THETA};
+use crate::levels::{self, Leveled};
 use crate::turns::{Over, Piece, Turns};
 use crate::words;
 use kalino_wire::socket::Polled;
@@ -115,6 +115,9 @@ fn read(ws: &mut Socket) -> Result<Got, String> {
 /// runs at a time, on a thread of its own, while audio keeps coming: the words so far whenever enough of it has come;
 /// in a lull at once, as the final would have them, which are the final unless the user speaks on. Let go before its
 /// final (the client gone, the session failed), the decode still running for it is stopped.
+/// Bytes of a second of audio (16 kHz, 16-bit).
+const SECOND: f64 = 32_000.0;
+
 struct Utterance {
     take: Arc<dyn Take>,
     done: Option<mpsc::Sender<(u64, Result<String, Failed>)>>,   // None once the final is waited for
@@ -124,20 +127,18 @@ struct Utterance {
     lull: bool,
     whole: Option<String>,       // the words heard out in this lull
     shown: String,
+    hot: Vec<String>,            // the context's hotwords
+    bytes: usize,                // audio so far
 }
 
 impl Utterance {
     fn begin(ears: &Ears, start: &Value) -> Result<Utterance, String> {
         let recognizer = ears.recognizer.as_ref().ok_or("this gateway hears turns alone, no words")?;
-        let named = start["hotwords"].as_array().into_iter().flatten().filter_map(Value::as_str);
-        let context = match start["context"].as_str() {
-            Some(c) if !c.is_empty() => c.to_string(),
-            _ => words::context(named),
-        };
-        let take = recognizer(&context, start["language"].as_str().unwrap_or("Chinese"))?;
+        let context = words::start_context(start);
+        let take = recognizer(&context, start["language"].as_str().unwrap_or(""))?;     // none said: the recognizer tells
         let (done, came) = mpsc::channel();
         Ok(Utterance { take, done: Some(done), came, n: 0, running: false, lull: false, whole: None,
-                       shown: String::new() })
+                       shown: String::new(), hot: words::hotwords(&context), bytes: 0 })
     }
 
     fn decode(&mut self, last: bool) {
@@ -151,6 +152,7 @@ impl Utterance {
     }
 
     fn add(&mut self, pcm: &[u8]) {
+        self.bytes += pcm.len();
         self.take.add(pcm);
         if !self.running && !self.lull && self.take.due() {
             self.decode(false);
@@ -193,6 +195,11 @@ impl Utterance {
     /// The speaker is done: the final. Its own sender goes first, so the decodes hold the only ones: should the final's
     /// end without a word (its thread panicked), the wait ends with them instead of holding the connection for good.
     fn last(mut self) -> Result<String, String> {
+        let text = self.heard_out()?;
+        Ok(if words::noise(&text, &self.hot, self.bytes as f64 / SECOND) { String::new() } else { text })
+    }
+
+    fn heard_out(&mut self) -> Result<String, String> {
         if !self.lull {                          // cut short: by the client, at the longest, or by the microphone's end
             self.lull(true);
         }
@@ -259,15 +266,20 @@ fn over(o: &Over) -> Value {
            "endpointed": o.endpointed, "windows": windows})
 }
 
-/// An open microphone: every turn heard in it, until the client says it has ended.
+/// An open microphone: every turn heard in it, until the client says it has ended. It is answered at once, before
+/// the ears read the context: ears still loading (hear::later) are waited for after that, and the audio the client
+/// sends meanwhile waits in the connection, to be heard once they are there.
 fn microphone(ws: &mut Socket, ears: &Ears, start: &Value) -> Result<(), String> {
+    send(ws, json!({"type": "ready", "turns": true}))?;
     if ears.recognizer.is_some() {
         Utterance::begin(ears, start)?;          // the context read now: the first turn does not wait for it
     }
-    let mut turns = Turns::new(|| Endpointer::new((ears.judges)(), PAUSE, THETA, HOLD));
+    let mut turns = Turns::new(|| {                // the levels as they are when the turn begins
+        let (need, hold) = levels::pause();
+        Endpointer::new(Leveled::new((ears.judges)()), need, THETA, hold).lulling(levels::lull())
+    });
     let mut utt: Option<Utterance> = None;       // the turn under way; none once it failed
     let mut echo = (start["channels"] == 2).then(Canceller::new);
-    send(ws, json!({"type": "ready", "turns": true}))?;
     loop {
         match utt.as_mut().map_or(Ok(None), Utterance::news) {
             Ok(Some(news)) => send(ws, news)?,

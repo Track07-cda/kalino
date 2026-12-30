@@ -87,7 +87,7 @@
    }
   },
   "line": {
-   "description": "A line of the conversation: the user's words (one stretch of talk under one key, sent again as more words come), what the assistant did or said (detail under it; its key sent again rewrites that line where it is), or a note in its tone.",
+   "description": "A line of the conversation: the user's words (one stretch of talk under one key, sent again as more words come; with no text, its words were dropped), what the assistant did or said (detail under it; its key sent again rewrites that line where it is), or a note in its tone.",
    "type": "object",
    "required": [
     "who",
@@ -151,7 +151,7 @@
    }
   },
   "status": {
-   "description": "The model in use and how to change it: the last word on what happened (note, in its tone), the ChatGPT account, the models to pick from, each kind of provider with its providers and their fields (a secret only as whether it is set), and the item that updates Kalino.",
+   "description": "The model in use and how to change it: the last word on what happened (note, in its tone), the ChatGPT account, the models to pick from, each kind of provider with its providers and their fields (a secret only as whether it is set), the speech recognition in use and its providers (as the models', each with its fields), and the item that updates Kalino.",
    "type": "object",
    "required": [
     "use",
@@ -252,6 +252,27 @@
       }
      }
     },
+    "speech": {
+     "type": "object",
+     "required": [
+      "use",
+      "providers"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "use": {
+       "type": "string",
+       "description": "the one in use; empty until the user picks one at the first start"
+      },
+      "providers": {
+       "type": "array",
+       "description": "the ways of hearing, this computer's own first",
+       "items": {
+        "$ref": "#/$defs/provider"
+       }
+      }
+     }
+    },
     "update": {
      "type": "object",
      "required": [
@@ -262,7 +283,7 @@
      "properties": {
       "version": {
        "type": "string",
-       "description": "a later version an update found it could not put in place itself; empty when none"
+       "description": "a later version than this one, seen by the daily look at the releases or found by an update that could not put it in place itself; empty when none"
       },
       "busy": {
        "type": "boolean"
@@ -303,6 +324,10 @@
     },
     "login": {
      "type": "string"
+    },
+    "checks": {
+     "description": "It can be tried with what it keeps (the check event): a way of hearing by an API or a server.",
+     "type": "boolean"
     },
     "fields": {
      "type": "array",
@@ -422,9 +447,13 @@
     "records",
     "listen_key",
     "always_listen",
+    "sensitivity",
+    "pause",
     "fast",
     "effort",
-    "steps"
+    "steps",
+    "check_updates",
+    "audio_cap"
    ]
   },
   "item": {
@@ -516,6 +545,12 @@
      "$ref": "#/$defs/login"
     },
     {
+     "$ref": "#/$defs/logout"
+    },
+    {
+     "$ref": "#/$defs/check"
+    },
+    {
      "$ref": "#/$defs/signin"
     },
     {
@@ -543,7 +578,7 @@
    }
   },
   "use": {
-   "description": "Use this provider from the next request on, with these fields set first.",
+   "description": "Use this provider from the next request on (a model's), or from the next thing said on (speech recognition's), with these fields set first.",
    "type": "object",
    "required": [
     "kind",
@@ -603,6 +638,46 @@
    "properties": {
     "kind": {
      "const": "login"
+    },
+    "provider": {
+     "type": "string"
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "logout": {
+   "description": "Sign out of this provider (the ChatGPT plan): its sign-in forgotten, the keys of the others kept.",
+   "type": "object",
+   "required": [
+    "kind",
+    "provider"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "logout"
+    },
+    "provider": {
+     "type": "string"
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "check": {
+   "description": "Try this way of hearing (a speech API, a server of the user's own) with what it keeps: the core says in the chat whether it works.",
+   "type": "object",
+   "required": [
+    "kind",
+    "provider"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "check"
     },
     "provider": {
      "type": "string"
@@ -735,7 +810,7 @@
    }
   },
   "hostEvent": {
-   "description": "What a window asks of the app that holds it, done there and not sent to the core: stop what is under way (as Esc does, which the core hears), quit Kalino (the core ends with the app), hide the window or minimize it, show it docked or large, and choose a folder for a setting.",
+   "description": "What a window asks of the app that holds it, done there and not sent to the core: stop what is under way (as Esc does, which the core hears), quit Kalino (the core ends with the app), hide the window or minimize it, show it docked or large, choose a folder for a setting, and take the next key pressed as the shortcut.",
    "oneOf": [
     {
      "$ref": "#/$defs/stop"
@@ -762,7 +837,19 @@
      "$ref": "#/$defs/drag"
     },
     {
+     "$ref": "#/$defs/unfold"
+    },
+    {
+     "$ref": "#/$defs/fit"
+    },
+    {
      "$ref": "#/$defs/folder"
+    },
+    {
+     "$ref": "#/$defs/shortcut"
+    },
+    {
+     "$ref": "#/$defs/key"
     }
    ]
   },
@@ -799,6 +886,40 @@
     }
    }
   },
+  "shortcut": {
+   "description": "Take the next key the user presses as the shortcut that starts and stops listening, as the app's menu does: the app sends it to the core as the setting listen_key (configure); Esc, or a key typing needs, leaves the shortcut as it is.",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "shortcut"
+    }
+   }
+  },
+  "key": {
+   "description": "A key pressed or let go in the window, by its KeyboardEvent.code: for an app that does not see keys pressed in its own window (Windows), whose shortcut they may be.",
+   "type": "object",
+   "required": [
+    "kind",
+    "code",
+    "down"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "key"
+    },
+    "code": {
+     "type": "string"
+    },
+    "down": {
+     "type": "boolean"
+    }
+   }
+  },
   "minimize": {
    "description": "Minimize the window to the Dock or the taskbar; the menu bar or the tray shows it again too.",
    "type": "object",
@@ -813,7 +934,7 @@
    }
   },
   "layout": {
-   "description": "Show the window docked at the side of the screen (panel) or as a large window that can be resized (window).",
+   "description": "Show the window docked at the side of the screen (panel), as a large window that can be resized (window), or hidden behind the island (island).",
    "type": "object",
    "required": [
     "kind",
@@ -827,7 +948,8 @@
     "as": {
      "enum": [
       "panel",
-      "window"
+      "window",
+      "island"
      ]
     }
    }
@@ -883,11 +1005,11 @@
       },
       "keys": {
        "type": "string",
-       "description": "the shortcut that starts and stops listening, in the user's language"
+       "description": "the shortcut that starts and stops listening, in the user's language; empty where the app watches no keys (the window then lists no shortcut)"
       },
       "core": {
        "type": "object",
-       "description": "whether the core the app started is running, and the last lines it printed (newest last), shown in the settings when it is not",
+       "description": "whether the core the app started is running, and the last lines it printed (newest last), shown in the settings when it is not; said only by an app that started the core (the user opened it), never for a core started in a terminal, and only then does the first start's guide open by itself",
        "required": [
         "running",
         "lines"
@@ -902,6 +1024,39 @@
          "maxItems": 20,
          "items": {
           "type": "string"
+         }
+        }
+       }
+      },
+      "level": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 1,
+       "description": "how loud the microphone is now, 0 to 1, for the island's waves"
+      },
+      "over": {
+       "type": "boolean",
+       "description": "whether the pointer is on the island, from an app whose page cannot tell when it leaves"
+      },
+      "island": {
+       "type": "object",
+       "required": [
+        "docked",
+        "notch"
+       ],
+       "additionalProperties": false,
+       "description": "whether the island is docked at the top of the screen, and the notch's width and height there (0, 0 without one)",
+       "properties": {
+        "docked": {
+         "type": "boolean"
+        },
+        "notch": {
+         "type": "array",
+         "minItems": 2,
+         "maxItems": 2,
+         "items": {
+          "type": "number",
+          "minimum": 0
          }
         }
        }
@@ -985,6 +1140,42 @@
    "properties": {
     "kind": {
      "const": "drag"
+    }
+   }
+  },
+  "unfold": {
+   "description": "From the island: show the window again.",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "unfold"
+    }
+   }
+  },
+  "fit": {
+   "description": "From the island: its size in CSS pixels, for its window.",
+   "type": "object",
+   "required": [
+    "kind",
+    "width",
+    "height"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "fit"
+    },
+    "width": {
+     "type": "number",
+     "minimum": 0
+    },
+    "height": {
+     "type": "number",
+     "minimum": 0
     }
    }
   },

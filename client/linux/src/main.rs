@@ -1,60 +1,109 @@
-//! Linux X11 adapter for Kalino's desktop protocol.
+//! Linux adapter for Kalino's desktop protocol: an X11 session's (desktop), or a Wayland one's (wayland), picked at
+//! the start by the session's type.
+mod dl;
 mod screen;
 mod audio;
 mod access;
+mod stage;
+mod portal;
+mod pipewire;
 mod keymap;
 mod control;
 mod apps;
 mod ime;
+mod keysyms;
 mod input;
 mod ring;
 mod marks;
 mod shell;
 mod desktop;
+mod wayland;
 use crate::control::Control;
 use crate::desktop::Linux;
 use crate::screen::Screen;
+use crate::wayland::Wayland;
 use kalino_agent_core::app::App;
 use kalino_agent_core::http::Server;
 use kalino_agent_core::launch::{self, Started};
-use kalino_agent_core::pose::Pose;
-use kalino_agent_core::{agent::Agent, bridge, child, lang, mark, window};
+use kalino_agent_core::{agent::Agent, bridge, child, lang, session, window};
 use std::io::{Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The tray icon's side, in pixels, and its colour: Kalino's teal, which shows on a light bar and a dark one.
-const ICON: u32 = 32;
-const TEAL: [u8; 3] = [0x20, 0x9d, 0x93];
+/// The desktop made at the start: an X11 session's, or a Wayland one's.
+enum Made {
+    X11(Arc<Linux>),
+    Wayland(Arc<Wayland>),
+}
+
+/// Whether this is GNOME's Wayland session (the X11 agent would see only XWayland's empty screen there); another
+/// Wayland desktop ends the agent with why.
+fn on_wayland() -> bool {
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let (kind, desktop) = (var("XDG_SESSION_TYPE"), var("XDG_CURRENT_DESKTOP"));
+    if let Some(named) = session::not_gnome(&kind, &desktop) {
+        launch::fail(&lang::tr(session::WAYLAND, &[("desktop", named)]));
+    }
+    session::gnome_on_wayland(&kind, &desktop)
+}
+
+/// WebKitGTK's switch from GPU buffers to its older drawing.
+const NO_DMABUF: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
 
 fn main() {
-    let monitor = OnceLock::new();
-    let made: OnceLock<Arc<Linux>> = OnceLock::new();
+    let wayland = on_wayland();
+    if wayland && std::env::var_os("GDK_BACKEND").is_none() {
+        // the window under XWayland, where it can be placed and kept above (GNOME has no layer for it); set while
+        // this is the one thread
+        std::env::set_var("GDK_BACKEND", "x11");
+        apps::OWN_ENV.lock().unwrap_or_else(|e| e.into_inner()).push("GDK_BACKEND");
+    }
+    if std::env::var_os(NO_DMABUF).is_none() {
+        std::env::set_var(NO_DMABUF, "1");    // NVIDIA refuses WebKitGTK's GPU buffers and the window stays blank
+        apps::OWN_ENV.lock().unwrap_or_else(|e| e.into_inner()).push(NO_DMABUF);
+    }
+    if launch::as_app() && asked_another() {
+        eprintln!("Kalino is open already: its window comes to the front");
+        std::process::exit(0);
+    }
+    let made: OnceLock<Made> = OnceLock::new();
     launch::start(
         || {
-            if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
-                launch::fail("Kalino requires an X11 session; choose Xorg at login")
+            if wayland {
+                let w = Arc::new(Wayland::open().unwrap_or_else(|why| launch::fail(&why)));
+                made.get_or_init(|| Made::Wayland(w.clone()));
+                return w;
             }
             let screen = Screen::open().unwrap_or_else(|e| launch::fail(&format!("X11: {e}")));
             let screen = Arc::new(screen);
             let control = Control::open()
                 .unwrap_or_else(|e| launch::fail(&format!("XTEST and XI2 required: {e}")));
-            monitor.get_or_init(|| control.clone());
-            made.get_or_init(|| Arc::new(Linux {
+            let linux = Arc::new(Linux {
                 marks: marks::Marks::new(screen.clone()),
                 screen,
                 control,
                 access: Default::default(),
                 app: OnceLock::new(),
-            })).clone()
+            });
+            made.get_or_init(|| Made::X11(linux.clone()));
+            linux
         },
         |s| eprintln!("{s}"),
         |agent, started, server| {
-            monitor.get().unwrap().clone().watch(agent.clone());
-            if let Some(linux) = made.get() {
-                with_a_window(&agent, &started, &server, linux.clone());
+            match made.get() {
+                Some(Made::X11(linux)) => {
+                    linux.control.clone().watch(agent.clone());
+                    let (screen, control) = (linux.screen.clone(), linux.control.clone());
+                    let shown = move || watch_when_shown(screen.clone(), control.clone());
+                    with_a_window(&agent, &started, &server, &linux.app, shown);
+                }
+                Some(Made::Wayland(w)) => {
+                    w.clone().watch(agent.clone());
+                    with_a_window(&agent, &started, &server, &w.app, || {});
+                }
+                None => {}
             }
             server.serve_forever();
         },
@@ -65,12 +114,9 @@ fn main() {
 /// The agent's window where this system can show it (shell): the page from its folder, the tray; the first line of
 /// the conversation opens it. As the app the user opened (--app), it shows at once and the core runs as the agent's
 /// child. Where the window cannot be had, said once, the agent goes on without it; the app has nothing to show then,
-/// and ends.
-fn with_a_window(agent: &Arc<Agent>, started: &Started, server: &Server, linux: Arc<Linux>) {
-    if started.app && asked_another() {
-        eprintln!("Kalino is open already: its window comes to the front");
-        std::process::exit(0);
-    }
+/// and ends. A second start of the app asked the first to show its window before it began (main).
+fn with_a_window(agent: &Arc<Agent>, started: &Started, server: &Server, shows: &OnceLock<Arc<App>>,
+                 shown: impl Fn() + Send + Sync + 'static) {
     let program = kalino_agent_core::folder::program();
     let shell = match shell::load(&program) {
         Ok(s) => s,
@@ -78,21 +124,20 @@ fn with_a_window(agent: &Arc<Agent>, started: &Started, server: &Server, linux: 
     };
     let here = std::env::current_dir().unwrap_or_default();
     let folder = bridge::folder(std::env::var(bridge::UI_VARIABLE).ok().as_deref(), &program, &here);
-    if !folder.join("index.html").is_file() {
-        let path = folder.display();
-        return without(started, &format!("The window's page is not at {path} (KALINO_UI names its folder): no window"));
+    if let Err(why) = bridge::page_there(&folder) {
+        return without(started, &why);
     }
     let script = bridge::host(lang::code(), &lang::texts(lang::code()));
-    let (screen, control) = (linux.screen.clone(), linux.control.clone());
     let app = App::new(agent.clone(), move |command| {
         shell.act(command);
         if command.contains_key("show") {
-            watch_when_shown(screen.clone(), control.clone());
+            shown();
         }
     }, "", || std::process::exit(0));
-    let _ = linux.app.set(app.clone());
-    let setup = window::setup(&folder.display().to_string(), &script, window::Layout::Panel, started.app,
-                              window::menu(&agent.menu_state(), started.app), &icon(), ICON);
+    let _ = shows.set(app.clone());
+    // the island shows; the window waits until it is asked for
+    let setup = window::setup(&folder.display().to_string(), &script, window::Layout::Panel, false,
+                              window::menu(&agent.menu_state(), false), &window::icon(), window::ICON);
     let told = app.clone();
     let said = std::sync::Once::new();
     shell.run(&setup, move |h| {
@@ -100,10 +145,9 @@ fn with_a_window(agent: &Arc<Agent>, started: &Started, server: &Server, linux: 
             said.call_once(|| eprintln!("kalino-agent: the window's page has loaded"));
         }
         told.happened(h)
-    });
+    }, || eprintln!("{}", shell::missing("it could not be made on this display")));
     hold(&app);
     if started.app {
-        app.open(None);
         let home = kalino_agent_core::folder::user_home();
         let core = child::core(std::env::var(child::CORE_VARIABLE).ok().as_deref(), &program, &home);
         app.run_core(&core, &format!("http://127.0.0.1:{}", server.port()), &started.token_file.display().to_string());
@@ -165,10 +209,4 @@ fn watch_when_shown(screen: Arc<Screen>, control: Arc<Control>) {
             std::thread::sleep(Duration::from_millis(50));
         }
     });
-}
-
-/// The tray's icon: Kalino's mark in teal, ICON pixels square, as RGBA.
-fn icon() -> Vec<u8> {
-    let shape = mark::shape(ICON as i32, ICON as i32, &Pose::default());
-    shape.cover.iter().flat_map(|&a| [TEAL[0], TEAL[1], TEAL[2], a]).collect()
 }

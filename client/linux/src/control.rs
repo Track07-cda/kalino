@@ -1,6 +1,6 @@
 //! XI2 raw events remain visible during grabs. Match our XTEST requests by serial, not a blind time window.
 use crate::keymap::{Lent, KEPT};
-use crate::screen::err;
+use crate::screen::{err, whose};
 use kalino_agent_core::{
     agent::Agent,
     wire::{monotonic, unable, Error},
@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use x11rb::{
     connection::Connection,
@@ -29,6 +29,9 @@ struct State {
     held: Vec<(u8, u8)>,
 }
 
+/// Requests of ours the server may run before an event we faked, whose serial it then carries.
+const OWN_SERIALS: u16 = 64;
+
 pub struct Control {
     pub x: RustConnection,
     root: u32,
@@ -40,7 +43,11 @@ pub struct Control {
     window: AtomicU32,       // the agent's own window as the screen has it (its frame), while it shows
     over: AtomicBool,        // the user's pointer is over it
     pid: u32,                // the atom a window's process is told by (_NET_WM_PID)
+    own: Mutex<Option<(Instant, Vec<Window>)>>,  // the agent's own windows on the screen (the island's among them)
 }
+
+/// How long a reading of the agent's own windows stands.
+const OWN_FRESH: Duration = Duration::from_secs(1);
 
 impl Control {
     pub fn open() -> Result<Arc<Self>, Error> {
@@ -89,6 +96,7 @@ impl Control {
             window: AtomicU32::new(x11rb::NONE),
             over: AtomicBool::new(false),
             pid,
+            own: Mutex::new(None),
         }))
     }
     pub fn check(&self) -> Result<(), Error> {
@@ -144,27 +152,31 @@ impl Control {
             control.action.lock().unwrap().give_back(&control.x, KEPT);
         });
     }
-    /// Whether the keyboard is the agent's own window's: the window with the input focus, or one it is in, is this
-    /// process's (its _NET_WM_PID). A focus that follows the pointer (PointerRoot) is no window's.
+    /// Whether the keyboard is the agent's own window's: the window with the input focus is this process's
+    /// (screen::whose). A focus that follows the pointer (PointerRoot) is no window's.
     fn typed_in(&self) -> bool {
         let Some(focus) = self.x.get_input_focus().ok().and_then(|c| c.reply().ok()) else { return false };
-        let (me, pointer_root) = (std::process::id(), 1);
-        let mut w = focus.focus;
-        for _ in 0..8 {
-            if w == x11rb::NONE || w == pointer_root || w == self.root {
-                return false;
-            }
-            let pid = self.x.get_property(false, w, self.pid, AtomEnum::CARDINAL, 0, 1).ok()
-                .and_then(|c| c.reply().ok()).and_then(|p| p.value32()?.next());
-            if pid == Some(me) {
-                return true;
-            }
-            match self.x.query_tree(w).ok().and_then(|c| c.reply().ok()) {
-                Some(tree) => w = tree.parent,
-                None => return false,
-            }
+        let (w, pointer_root) = (focus.focus, 1);
+        w != x11rb::NONE && w != pointer_root && w != self.root
+            && whose(&self.x, self.pid, &[w])[0] == Some(std::process::id())
+    }
+    /// The agent's own windows on the screen, its window and its island: the root's children of this process.
+    fn own_windows(&self) -> Vec<Window> {
+        let mut kept = self.own.lock().unwrap();
+        if let Some((_, own)) = kept.as_ref().filter(|(at, _)| at.elapsed() < OWN_FRESH) {
+            return own.clone();
         }
-        false
+        let tops = self.x.query_tree(self.root).ok().and_then(|c| c.reply().ok()).map(|t| t.children).unwrap_or_default();
+        let me = Some(std::process::id());
+        let own: Vec<Window> = tops.iter().zip(whose(&self.x, self.pid, &tops)).filter(|(_, p)| *p == me)
+            .map(|(&w, _)| w).collect();
+        *kept = Some((Instant::now(), own.clone()));
+        own
+    }
+    /// Whether the pointer is over one of the agent's own windows now, `but` aside (the one its crossings tell of).
+    fn on_own(&self, but: Window) -> bool {
+        let under = self.x.query_pointer(self.root).ok().and_then(|c| c.reply().ok()).map(|p| p.child);
+        under.is_some_and(|w| w != x11rb::NONE && w != but && self.own_windows().contains(&w))
     }
     // Select crossings of the agent's own window (its frame, Screen::own) on the raw input connection: the user's
     // pointer there takes nothing over. The server orders them with button presses and respects the temporary
@@ -235,7 +247,9 @@ impl Control {
                     _ => continue,
                 };
                 let mut s = self.state.lock().unwrap();
-                if let Some(i) = s.expected.iter().position(|v| *v == (serial, kind, key)) {
+                // the server may run the faked event after more requests of ours: its serial a few past the request's
+                let ours = |v: &(u16, u8, u8)| (v.1, v.2) == (kind, key) && serial.wrapping_sub(v.0) < OWN_SERIALS;
+                if let Some(i) = s.expected.iter().position(ours) {
                     s.expected.remove(i);
                     continue;
                 }
@@ -244,18 +258,14 @@ impl Control {
                 if kind == KEY_PRESS_EVENT && key != self.escape && s.held.is_empty() && self.typed_in() {
                     continue;
                 }
-                if window != x11rb::NONE && s.held.is_empty() {
+                if s.held.is_empty() {
                     // Raw motion precedes Enter/Leave. Check its destination, so the first move into the
                     // agent's window does not void an observation and the first move out still counts. For presses
-                    // use the ordered crossings: the pointer may have moved again since the click.
+                    // use the ordered crossings of the window: the pointer may have moved again since the click;
+                    // the island, which has none watched, where the pointer is now.
                     let on_window = match kind {
-                        MOTION_NOTIFY_EVENT => self
-                            .x
-                            .query_pointer(self.root)
-                            .ok()
-                            .and_then(|cookie| cookie.reply().ok())
-                            .is_some_and(|p| p.child == window),
-                        BUTTON_PRESS_EVENT => self.over.load(SeqCst),
+                        MOTION_NOTIFY_EVENT => self.on_own(x11rb::NONE),
+                        BUTTON_PRESS_EVENT => (window != x11rb::NONE && self.over.load(SeqCst)) || self.on_own(window),
                         _ => false,
                     };
                     if on_window {

@@ -16,7 +16,7 @@ enum Picture {
     static let bgra = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue
                                    | CGBitmapInfo.byteOrder32Little.rawValue)
 
-    static func composed(_ f: Frame, width: Int, screenWidth: Double) throws -> Frame {
+    static func composed(_ f: Frame, width: Int, on: Display) throws -> Frame {
         let image = try cgImage(f, alpha: true)
         let w = 0 < width && width < f.width ? width : f.width
         let h = w == f.width ? f.height : max(1, Int((Double(f.height) * Double(w) / Double(f.width)).rounded()))
@@ -30,8 +30,9 @@ enum Picture {
             ctx.interpolationQuality = .high
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
             if let cursor {
-                let s = Double(w) / screenWidth                // points to the picture's pixels
-                let p = Input.pointer()
+                let s = Double(w) / on.w                       // points to the picture's pixels
+                let global = Input.pointer()
+                let p = CGPoint(x: global.x - on.x, y: global.y - on.y)     // from the display's top left
                 let size = cursor.size
                 // A bitmap context counts y from the bottom.
                 ctx.draw(cursor.image, in: CGRect(x: (p.x - cursor.hot.x) * s,

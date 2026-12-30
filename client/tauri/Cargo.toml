@@ -2,7 +2,7 @@
 name = "kalino-window"
 edition = "2021"
 license = "Apache-2.0"
-description = "The Kalino agent's window on Linux: the page in a web view and the tray, a library the agent loads"
+description = "The Kalino agent's window on Linux and Windows: the page in a web view (and the tray on Linux), a library the agent loads"
 workspace = "../../crates"
 
 [lib]
@@ -10,9 +10,13 @@ name = "kalino_window"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-gtk = "0.19.0"
 kalino-agent-core = { path = "../../crates/agent" }
 serde_json = "1"
 tao = "0.38.0"
-tray-icon = "0.29.0"
 wry = "0.58.2"
+
+# The folder chooser and the tray, Linux's: the Windows agent has a tray of its own and opens the chooser itself
+# (client/win)
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19.0"
+tray-icon = "0.29.0"

@@ -9,6 +9,10 @@ use std::time::Duration;
 /// In a child's environment: the process it lives as long as.
 pub const PARENT: &str = "KALINO_PARENT";
 
+/// How a child of Kalino's is made on Windows, unseen: a console program given no console window of its own
+/// (CREATE_NO_WINDOW), the core's agent and ears, an app's core, and what stops it.
+pub const NO_WINDOW: u32 = 0x0800_0000;
+
 /// The process PARENT names, its value `given`: none unless that is a number, spaces round it aside. On Unix pid 1 is
 /// no parent to wait for: a process whose parent has ended is pid 1's child. Windows gives a process no other parent,
 /// and any process may be waited for.

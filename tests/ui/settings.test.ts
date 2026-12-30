@@ -2,7 +2,7 @@
 // update is under way), and the events each choice sends, every one a message the schema knows.
 import { afterEach, describe, expect, it } from "vitest";
 import type * as P from "../../client/ui/src/gen/protocol";
-import { atDefault, card, changes, complete, configure, needsLogin, pick, save, shelves, shown, update, useIt } from "../../client/ui/src/settings";
+import { atDefault, card, changeKeys, changes, complete, configure, listed, needsLogin, pick, save, shelves, shown, update, useIt } from "../../client/ui/src/settings";
 import { sample, wrong } from "./protocol";
 
 const status = sample<P.Providers>("show-providers").providers;
@@ -87,6 +87,7 @@ describe("the settings", () => {
     const newer = updating.update?.version ?? "";
     expect(newer).not.toBe("");
     expect(update({ ...status, update: { version: newer, busy: false } })?.text).toBe(`Update to ${newer}`);
+    expect(update(sample<P.Providers>("show-providers-newer").providers)?.newer).toBe(true);      // the daily look's
     expect(update(updating)).toEqual({ text: "Updating…", newer: false, event: null });
     expect(update({ ...status, update: undefined })).toBeNull();
     expect(update(null)).toBeNull();
@@ -94,7 +95,8 @@ describe("the settings", () => {
 
   it("draw Kalino's other settings as the core sends them, and set each with configure", () => {
     const named = Object.fromEntries(config.map((i) => [i.name, i]));
-    expect(config.map((i) => i.name)).toEqual(["lang", "records", "listen_key", "always_listen", "fast", "effort", "steps"]);
+    expect(config.map((i) => i.name))
+      .toEqual(["lang", "records", "listen_key", "always_listen", "fast", "effort", "steps", "check_updates"]);
     expect(checked(configure(named.lang, "zh"))).toEqual({ kind: "configure", name: "lang", value: "zh" });
     expect(shown(named.lang, "")).toBe("Follow the system");                     // by the name the core gives it
     expect(checked(configure(named.always_listen, false))).toEqual({ kind: "configure", name: "always_listen", value: false });
@@ -105,7 +107,10 @@ describe("the settings", () => {
       { kind: "configure", name: "records", value: "/home/u/Elsewhere" });
     expect(checked(configure(named.records, null))).toEqual({ kind: "configure", name: "records", reset: true });
     expect(shown(named.listen_key, "Right Command")).toBe("Right Command");     // the app's names for its keys
-    expect(shown(named.listen_key, "")).toBe("54");
+    expect([listed(named.listen_key, "Right Command"), listed(named.listen_key, "")]).toEqual([true, false]);
+    expect([changeKeys(), wrong("hostEvent", changeKeys())]).toEqual([sample("host-shortcut"), []]);   // the app's to do
+    expect(checked(configure(named.listen_key, null))).toEqual({ kind: "configure", name: "listen_key", reset: true });
+    expect(listed(named.always_listen, "")).toBe(true);                         // the app watches no keys: no shortcut
     expect(shown(named.records, "")).toBe(named.records.value);
     expect(shown(named.always_listen, "")).toBe("");                            // its switch shows it
     expect(shown(named.effort, "")).toBe("Low");                                // a choice by the name the core gives it

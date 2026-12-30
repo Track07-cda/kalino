@@ -9,10 +9,11 @@ use crate::args::{Exit, Kind, Namespace, Nargs, Parser, Refused, Value, FLOAT, I
 use kalino_judge::safety::ACT_KINDS;
 use kalino_models::chatgpt;
 use kalino_models::spend::cap_of;
-use crate::prompt::say;
+use crate::prompt::{ask, say};
 use crate::choose;
-use crate::providers::{built_in_apis, capped, defined, gaps, keep_in_use, left_out_line, log_out, name, no_provider_line,
-                       provider, providers_file, value, wrong, SettingsError};
+use crate::providers::{built_in_apis, capped, catalog, defined, gaps, keep_in_use, left_out_line, log_out, name,
+                       no_provider_line, provider, providers_file, signed_in, value, wrong, SettingsError};
+use crate::screen;
 use crate::session::{Engine, Options};
 use crate::start::{self, running, runs, start_session, Asked, KEEP_DAYS};
 use std::path::Path;
@@ -75,6 +76,18 @@ fn agent_switches(p: &mut Parser, help: [&str; 2]) {
     }
 }
 
+/// --echo on|off, kalino start's and live's: what the computer plays taken out of the microphone where the agent gives
+/// it (on, the default), or the microphone alone (off), for a test machine whose test voice is played through the
+/// computer too. Named neither in the usage nor the help (SUPPRESS), and not in the window's settings.
+fn echo_switch(p: &mut Parser) {
+    p.arg(&["--echo"]).choices(&["on", "off"]).help(SUPPRESS);
+}
+
+/// What --echo says (echo_switch): on unless off.
+fn echo(ns: &Namespace) -> bool {
+    text(ns, "echo", "on") != "off"
+}
+
 pub fn build_parser() -> Parser {
     build_parser_for(&places::kalino())
 }
@@ -126,6 +139,7 @@ pub fn build_parser_for(data: &Path) -> Parser {
         so.arg(&[switch]).store_true().help(SUPPRESS);
     }
     agent_switches(so, [SUPPRESS, SUPPRESS]);       // for the app that starts kalino, named nowhere in the help
+    echo_switch(so);
     so.arg(&["--threads"]).kind(INT).help("CPU threads for speech recognition");
     so.arg(&["--port"]).kind(INT).help("the agent's port (a free one by default)");
     so.arg(&["--timeout"]).kind(FLOAT).help("the most seconds to run");
@@ -144,8 +158,11 @@ pub fn build_parser_for(data: &Path) -> Parser {
                forward this port to your own");
     gp.arg(&["--no-browser"]).store_true().help("chatgpt: print the sign-in address without opening a browser");
 
-    let op = ap.command("logout", "log out: the ChatGPT sign-in and the keys kept go, and kalino asks which model \
-                                   next time");
+    let op = ap.command("logout", "log out: the ChatGPT sign-in and the keys kept go (asked first), and kalino asks \
+                                   which model next time; with a provider, its sign-in or key alone");
+    op.arg(&["which"]).nargs(Nargs::Maybe).default(Value::Str(String::new())).metavar("PROVIDER")
+        .help("chatgpt, or an API such as deepseek: its sign-in or key alone goes, nothing else");
+    op.arg(&["--yes", "-y"]).store_true().help("log out of everything without being asked");
     op.arg(&["--store"]).default(Value::Str(chatgpt::store().display().to_string()))
         .help("where the sign-in is kept");
 
@@ -210,6 +227,10 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
         .help("--early model or probe: seconds the words being spoken hold still before the model is asked from them \
                (0: at every change); a final is asked at once. Left out, 0.5 while the microphone hears the user all \
                the time, 0 while it hears them because they asked (a tap of the talk key)");
+    // --pause-is-done on|off, --early probe with a hold: words that held still are asked about as finished (on, the
+    // default) or as still being said (off, Python's way), for a bench's arm. Named neither in the usage nor the help
+    // (SUPPRESS), as Python's kalino has no such switch.
+    lp.arg(&["--pause-is-done"]).choices(&["on", "off"]).help(SUPPRESS);
     lp.arg(&["--no-warm"]).store_true()
         .help("do not warm the cache with the whole utterance put back at the start when the words hold still");
     lp.arg(&["--regroup"]).choices(&["end", "beat"])
@@ -247,6 +268,7 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
     // one that reads no list (the bench's arm without it). Named neither in the usage nor the help (SUPPRESS), as
     // Python's kalino has no such switch.
     lp.arg(&["--controls"]).choices(&["on", "off"]).help(SUPPRESS);
+    echo_switch(lp);
     lp.arg(&["--model-url"]).help("an OpenAI-compatible model endpoint");
     lp.arg(&["--model"]).help("the model: a name on the server (the model field of --key-file if left out), \
                                chatgpt:<model>, claude-*, deepseek:<model>, gemini:<model> or openai:<model>");
@@ -391,11 +413,11 @@ pub fn options(ns: &Namespace) -> Options {
         jev: text(ns, "jev", &d.jev), jev_key_file: text(ns, "jev_key_file", &d.jev_key_file),
         wait_final: ns.get("wait_final").is_some_and(Value::flag), early: text(ns, "early", &d.early),
         ahead: number(ns, "ahead", d.ahead), hold: real(ns, "hold", d.hold), hold_by_ear: !given(ns, "hold"),
-        desktop: text(ns, "desktop", &d.desktop),
+        pause_is_done: text(ns, "pause_is_done", "on") != "off", desktop: text(ns, "desktop", &d.desktop),
         agent: text(ns, "agent", &d.agent), agent_token_file: text(ns, "agent_token_file", &d.agent_token_file),
         computer: text(ns, "computer", &d.computer),
         computer_token_file: text(ns, "computer_token_file", &d.computer_token_file), here: d.here,
-        controls: text(ns, "controls", &d.controls),
+        controls: text(ns, "controls", &d.controls), echo: echo(ns),
         after: real(ns, "after", d.after), settle: ns.get("settle").is_some_and(Value::flag),
         look: ns.get("look").is_some_and(Value::flag), jpeg: ns.get("jpeg").is_some_and(Value::flag),
         picture_width: number(ns, "picture_width", d.picture_width), model: text(ns, "model", &d.model),
@@ -443,7 +465,7 @@ pub fn asked(ns: &Namespace) -> Asked {
         check_done: number(ns, "check_done", s.check_done), think_cap: number(ns, "think_cap", s.think_cap),
         api_think_cap: number(ns, "think_cap", s.api_think_cap),
         timeout: real(ns, "timeout", s.timeout), stream_acts: on(ns, "stream_acts", s.stream_acts),
-        blind: on(ns, "blind", s.blind), act_most: number(ns, "act_most", s.act_most).max(1),
+        blind: on(ns, "blind", s.blind), act_most: number(ns, "act_most", s.act_most).max(1), echo: echo(ns),
         ..s
     };
     Asked { api: text(ns, "api", &d.api), model: text(ns, "model", &d.model), model_url: text(ns, "model_url", &d.model_url),
@@ -475,12 +497,12 @@ pub fn read_for(argv: &[String], data: &Path) -> Read {
         let code = lang::code_of(named);
         let known = lang::languages();
         if !known.contains(&code.as_str()) {
-            say(&tr("Kalino does not speak {given}: one of {names}", &[("given", named), ("names", &known.join(", "))]));
+            say(&tr("Unsupported language {given}: choose one of {names}", &[("given", named), ("names", &known.join(", "))]));
             return Read::Ended(Exit { code: 2, out: String::new(), err: String::new() });
         }
         let over = match lang::remember(&code) {
             Ok(over) => {
-                say(&tr("From now on Kalino speaks English (for Chinese: kalino --lang zh)", &[]));
+                say(&tr("Language set to English (for Chinese: kalino --lang zh)", &[]));
                 over
             }
             Err(e) => {
@@ -489,7 +511,7 @@ pub fn read_for(argv: &[String], data: &Path) -> Read {
             }
         };
         if !over.is_empty() {
-            say(&tr("But KALINO_LANG={over} is set in this environment and goes first the next time; unset it",
+            say(&tr("KALINO_LANG={over} is set in this environment and takes precedence; unset it",
                     &[("over", &over)]));
         }
     }
@@ -544,7 +566,7 @@ pub fn login(ns: &Namespace) -> Result<i32, SettingsError> {
     }
     let chosen = if which.is_empty() {
         if !terminal {
-            say(&tr("kalino login asks in a terminal; or name the provider, such as kalino login deepseek (its key on \
+            say(&tr("kalino login needs a terminal; or name the provider, such as kalino login deepseek (its key on \
                      standard input)", &[]));
             return Ok(2);
         }
@@ -554,7 +576,7 @@ pub fn login(ns: &Namespace) -> Result<i32, SettingsError> {
         choose::plan(&which, &model, port, !ns.get("no_browser").is_some_and(Value::flag), terminal)?
     } else if which == "server" {
         if !terminal {
-            say(&tr("kalino login server asks in a terminal; or name the server: kalino --server http://…/v1", &[]));
+            say(&tr("kalino login server needs a terminal; or name the server: kalino --server http://…/v1", &[]));
             None
         } else {
             choose::server()?
@@ -566,7 +588,7 @@ pub fn login(ns: &Namespace) -> Result<i32, SettingsError> {
     let paid = capped(&kind, &store)?;
     if !cap.is_empty() && !paid {
         let title = tr(&provider(&kind, &store)?.map(|b| b.title).unwrap_or_default(), &[]);
-        say(&tr("{provider} has no prices written down, so no cap applies: it bills you itself", &[("provider", &title)]));
+        say(&tr("{provider} has no prices set, so no cap applies: it bills you directly", &[("provider", &title)]));
     }
     if !cap.is_empty() && paid {
         cfg.insert("cap".into(), serde_json::json!(cap));
@@ -579,32 +601,83 @@ pub fn login(ns: &Namespace) -> Result<i32, SettingsError> {
     keep_in_use(&kind, &cfg, &store, &|line| crate::screen::print(line))?;     // printed as it is, as Python's keep
     let cap = if paid {
         let given = value(&cfg, "cap");
-        tr("; it may spend up to {cap} USD (kalino login {kind} --cap changes it)",
+        tr("; spending cap {cap} USD (change it with kalino login {kind} --cap)",
            &[("cap", if given.is_empty() { "0" } else { &given }), ("kind", &kind)])
     } else {
         String::new()
     };
-    say(&tr("Ready: {name}{cap}. kalino starts with it", &[("name", &name(&kind, &cfg, &store)?), ("cap", &cap)]));
+    say(&tr("Ready: {name}{cap}. kalino will start with it", &[("name", &name(&kind, &cfg, &store)?), ("cap", &cap)]));
     Ok(0)
 }
 
-/// Log out (providers' log_out): the next kalino asks which model to use. What is not gone, and what stays on this
-/// machine, is said.
-pub fn logout(store: &Path) -> Result<i32, SettingsError> {
-    let out = log_out(&providers_file(), store)?;
+/// Log out of one provider alone, `which` (kalino logout chatgpt, kalino logout deepseek): the ChatGPT sign-in, or an
+/// API's key, the rest kept.
+fn logout_of(which: &str, store: &Path) -> Result<i32, SettingsError> {
+    let providers = providers_file();
+    if which == "chatgpt" {
+        let left = crate::providers::sign_out(&providers, store)?;
+        say(&if left.is_empty() { tr("Signed out of ChatGPT; the keys kept here stay", &[]) } else { left });
+        return Ok(0);
+    }
+    let Some(b) = provider(which, &providers)? else {
+        let names: Vec<String> = catalog(&providers)?.into_iter().map(|(k, _)| k).collect();
+        say(&no_provider_line(which, &names));
+        return Ok(2);
+    };
+    let title = tr(&b.title, &[]);
+    say(&if crate::providers::forget_keys(which, &providers)? {
+        tr("The key kept for {provider} is gone; the rest stays", &[("provider", &title)])
+    } else {
+        tr("No key is kept for {provider}", &[("provider", &title)])
+    });
+    Ok(0)
+}
+
+/// Log out (providers' log_out): the next kalino asks which model to use. Everything goes, so what goes is said first
+/// and asked (`yes` given, not); off a terminal it is not done unless given. What is not gone, and what stays on this
+/// machine, is said. With a provider named, its sign-in or key alone (logout_of).
+pub fn logout(store: &Path, which: &str, yes: bool) -> Result<i32, SettingsError> {
+    if !which.is_empty() {
+        return logout_of(which, store);
+    }
+    let providers = providers_file();
+    let mut going: Vec<String> = Vec::new();
+    if signed_in(store) {
+        going.push(tr("ChatGPT plan", &[]));
+    }
+    for kind in crate::providers::with_keys(&providers)? {
+        if let Some(b) = provider(&kind, &providers)? {
+            going.push(tr(&b.title, &[]));
+        }
+    }
+    if !yes && !going.is_empty() {
+        say(&tr("This signs out of everything: {what}. To sign out of one alone: kalino logout chatgpt, or kalino \
+                 logout deepseek", &[("what", &kalino_base::lang::listed(&going))]));
+        if !screen::input_tty() {
+            say(&tr("Nothing changed; to go on without being asked: kalino logout --yes", &[]));
+            return Ok(2);
+        }
+        let answer = ask(&tr("Sign out of all of it? (y/N) ", &[]), "").to_lowercase();
+        if !matches!(answer.as_str(), "y" | "yes") {
+            say(&tr("Nothing given; nothing changed", &[]));
+            return Ok(1);
+        }
+    }
+    let out = log_out(&providers, store)?;
     if out.left.is_empty() {
-        say(&tr("Logged out: the ChatGPT sign-in and the keys kept on this machine are gone; kalino asks which model \
-                 next time", &[]));
+        say(&tr("Logged out: the ChatGPT sign-in and the keys saved on this machine were removed; kalino will ask for \
+                 a model next time", &[]));
     } else {
         say(&out.left);                 // a file that could not be removed, in the system's words
     }
     for variable in &out.env {
-        say(&tr("{env} still gives a key from this environment; unset it to stop that", &[("env", variable)]));
+        say(&tr("{env} still provides a key from this environment; unset it to stop using it", &[("env", variable)]));
     }
     let folder = runs();
     if std::fs::read_dir(&folder).is_ok_and(|mut d| d.next().is_some()) {
-        say(&tr("What was said, typed and seen stays in {folder}, each session for {days} days. Delete that folder to be \
-                 rid of it now.", &[("folder", &folder.display().to_string()), ("days", &KEEP_DAYS.to_string())]));
+        say(&tr("Speech, typed text and screenshots are kept in {folder} for {days} days per session. Delete that \
+                 folder to remove them now.",
+                &[("folder", &folder.display().to_string()), ("days", &KEEP_DAYS.to_string())]));
     }
     Ok(if out.left.is_empty() { 0 } else { 1 })
 }
@@ -635,7 +708,7 @@ fn config(ns: &Namespace) -> i32 {
     let (name, given, reset) = (text(ns, "name", ""), text(ns, "value", ""), ns.get("reset").is_some_and(Value::flag));
     if reset || !given.is_empty() {
         if name.is_empty() {
-            say(&tr("Name the setting: kalino config NAME VALUE", &[]));
+            say(&tr("Usage: kalino config NAME VALUE", &[]));
             return 2;
         }
         if name == "listen_key" && !reset && crate::config::item_on(&name, std::env::consts::OS).is_ok() {
@@ -673,9 +746,9 @@ fn update() -> i32 {
             0
         }
         Ok(Updated::Placed(version, _)) => {
-            say(&tr("Kalino {version} is in place: run kalino to start it", &[("version", &version)]));
+            say(&tr("Kalino {version} is installed: run kalino to start it", &[("version", &version)]));
             if running() {
-                say(&tr("The Kalino already running stays as it is until you quit it and run kalino again", &[]));
+                say(&tr("The running Kalino keeps its version until you quit it and run kalino again", &[]));
             }
             0
         }
@@ -697,7 +770,8 @@ pub fn run(cmd: &str, ns: Namespace) -> i32 {
     let done = match cmd {
         "start" => start::start(&asked(&ns), &engine),
         "live" => Ok(engine.live(options(&ns))),
-        "logout" => logout(Path::new(&text(&ns, "store", ""))),
+        "logout" => logout(Path::new(&text(&ns, "store", "")), &text(&ns, "which", ""),
+                           ns.get("yes").is_some_and(Value::flag)),
         "config" => Ok(config(&ns)),
         "stop" => Ok(stop()),
         "update" => Ok(update()),
@@ -705,7 +779,7 @@ pub fn run(cmd: &str, ns: Namespace) -> i32 {
             if code != 0 {
                 Ok(code)
             } else if running() {
-                say(&tr("The Kalino already running switches to it too, from your next request on", &[]));
+                say(&tr("The running Kalino also switches to it from your next request", &[]));
                 Ok(0)
             } else if crate::screen::input_tty() {          // in a terminal it goes on to start
                 start::start(&Asked { settled: true, ..Asked::default() }, &engine)

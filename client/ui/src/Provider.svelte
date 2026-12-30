@@ -2,8 +2,9 @@
      needs where the core says so. A click on a provider that is ready uses it at once; on one that still needs something,
      or on the one in use, it opens its fields, as its arrow does for any.
      Opened, its fields. A secret shows only whether it is set; what is typed in it goes to the core once and
-     is gone from the box. Its first button signs in where the provider needs that, else uses it with what was typed
-     (once nothing it needs is missing); Save keeps what was typed without changing the model in use. -->
+     is gone from the box; what is typed in another stays there. Its first button signs in where the provider needs that, else uses it with what was typed
+     (once nothing it needs is missing); Save keeps what was typed without changing the model in use. One reached by
+     signing in has Sign out once it is signed in. -->
 <script lang="ts">
   import type * as P from "./gen/protocol";
   import { send, tr } from "./host";
@@ -21,6 +22,7 @@
 
   let typed: Typed = $state({});
   const login = $derived(needsLogin(provider));
+  const signedIn = $derived(!!provider.login && !login);    // one reached by signing in, signed in now
   const using = $derived(useIt(provider, typed));
   const saving = $derived(save(provider, typed));
 
@@ -29,8 +31,8 @@
       return;
     }
     send(e);
-    if (e.kind !== "login") {
-      typed = {};                            // the core's now: the fields show what it says next
+    if (e.kind !== "login") {                // a secret goes from the box at once; the rest stay, should the core say no
+      typed = Object.fromEntries(Object.entries(typed).filter(([k]) => !provider.fields.some((f) => f.name === k && f.secret)));
     }
   }
 
@@ -109,6 +111,12 @@
         {:else}
           <Button primary type="submit" disabled={!using}>{tr("Use")}</Button>
           <Button disabled={!saving} onclick={() => go(saving)}>{tr("Save")}</Button>
+        {/if}
+        {#if provider.checks && provider.ready}
+          <Button onclick={() => send({ kind: "check", provider: provider.id })}>{tr("Check")}</Button>
+        {/if}
+        {#if signedIn}
+          <Button onclick={() => send({ kind: "logout", provider: provider.id })}>{tr("Sign out")}</Button>
         {/if}
       </div>
     </form>

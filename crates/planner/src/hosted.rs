@@ -13,8 +13,8 @@
 use crate::brief::{answers, as_action, became, broke_off, check_answer, controls, controls_text, done_question,
                    found_controls, laid_out, picture, reply_text, round_and_round, same_controls,
                    screen_date, spend_of, stays_quiet, to_type, url_size, without_controls, yes_answer, yes_question,
-                   Acts, Begins, Call, Failed, GivenUp, Heard, Machine, Planner, Writing, UNFINISHED, ZOOMS};
-use crate::brief::{how_it_ran, noted, taken};
+                   Acts, Begins, Call, Failed, GivenUp, Heard, Labels, Machine, Planner, Writing, UNFINISHED, ZOOMS};
+use crate::brief::{displays_said, handed_over, how_it_ran, noted, sent_back, taken, Handed, Handover};
 use crate::compact::{starts_over, Compaction, Kept, Steps, MAX_STEPS};
 use kalino_base::json::{self as pyjson, PLAIN};
 use kalino_base::lang::tr;
@@ -137,12 +137,15 @@ pub fn pictureless(v: &Value) -> Value {
     }
 }
 
-/// What a request is put together from, beside the conversation.
+/// What a request is put together from, beside the conversation: the settings, and the effort in use (the settings',
+/// or the one the session changed to since: Planner::tune).
 pub struct Context<'a> {
     pub s: &'a Settings,
+    pub effort: &'a str,
     pub today: &'a str,
-    /// the first screenshot's size as sent
+    /// the latest screenshot's size as sent, and how many displays its reading lists
     pub size: (u32, u32),
+    pub displays: usize,
     pub model: &'a str,
 }
 
@@ -217,11 +220,20 @@ pub trait Format: Send + Sync + 'static {
     /// what of a reply ran is told the model call by call from them (brief's answers).
     fn parts(&self, c: &ToolCall) -> usize;
 
+    /// The most actions an act call takes from the next request on (the setting steps), for a format whose calls take
+    /// several; one that takes one action a call has nothing to change.
+    fn set_most(&self, _most: usize) {}
+
     /// What reads a reply's actions as it is written, each as soon as it is whole, its points scaled from the screenshot
-    /// to the screen by (sx, sy); None for a format whose replies are taken whole.
-    fn act_reader(&self, _s: &Settings, _sx: f64, _sy: f64, _width: f64, _height: f64) -> Option<Box<dyn ReadsActs>> {
+    /// to the screen as `labels` has it, a click named as name_clicks names it; None for a format whose replies are
+    /// taken whole.
+    fn act_reader(&self, _s: &Settings, _labels: &Labels) -> Option<Box<dyn ReadsActs>> {
         None
     }
+
+    /// A reply with each click at a point that names nothing named after the control under its point (`labels`), where
+    /// it would be turned away for its name (chatgpt's act); a format that turns none away leaves it as it is.
+    fn name_clicks(&self, _reply: &mut [Value], _labels: &Labels) {}
 }
 
 /// Reads a reply's actions as the reply is written (Format::act_reader): told each piece as the client hears it (reply's
@@ -240,8 +252,9 @@ struct Broken {
     actions: Vec<(String, usize)>,
 }
 
-/// The core's decision for one reply: its calls as one action, those that cannot run left out; with no call, its words
-/// as the last word to the user. `steps`: what one call does on the screen.
+/// The core's decision for one reply: its calls as one action, those that cannot run left out (where none of them
+/// runs and one could not, the reply is sent back: sent_back); with no call, its words as the last word to the user.
+/// `steps`: what one call does on the screen.
 pub fn decided(who: &str, words: &str, calls: &[ToolCall], steps: impl Fn(&ToolCall) -> Result<Vec<Step>, Failed>)
                -> Result<Decision, Failed> {
     if calls.is_empty() {
@@ -254,7 +267,11 @@ pub fn decided(who: &str, words: &str, calls: &[ToolCall], steps: impl Fn(&ToolC
         return Ok(Decision { kind: "say".into(), ..Decision::default() });
     }
     let each: Vec<Vec<Step>> = calls.iter().filter(|c| c.fault.is_empty()).map(&steps).collect::<Result<_, _>>()?;
-    Ok(as_action(each.into_iter().flatten().collect(), words))
+    let all: Vec<Step> = each.into_iter().flatten().collect();
+    if all.is_empty() && calls.iter().any(|c| !c.fault.is_empty()) {
+        return Ok(sent_back());
+    }
+    Ok(as_action(all, words))
 }
 
 /// What the user hears when no more requests can be made: why, and what to do about it. None for an error that is no
@@ -265,8 +282,7 @@ pub fn stop_line(e: &Error) -> Option<String> {
         Error::Account(a) => if a.why == "credit" { no_credit_line() } else { key_refused_line() },
         Error::Spend(Refused::Uncounted { path, why }) => {
             let file = path.display().to_string();
-            tr("Kalino cannot keep count of what this API costs in {file} ({error}), so it makes no paid calls. \
-                Stopping here.", &[("file", &file), ("error", why)])
+            tr("Kalino cannot record this API's costs in {file} ({error}), so paid calls are disabled. Stopped.", &[("file", &file), ("error", why)])
         }
         Error::Spend(Refused::Cap(_)) => spend_limit_line(),
         _ => return None,
@@ -307,6 +323,12 @@ impl Written {
 struct State {
     turns: Vec<Exchange>,
     pending: HashMap<String, Exchange>,
+    /// the effort changed to while the session runs (tune); None: the settings'
+    effort: Option<String>,
+    /// the conversation before this planner took the session over (take_over), to be laid out with the next request's
+    /// records; and as it was laid out (handed_over), in front of the conversation
+    handed: Option<Handover>,
+    earlier: String,
     /// requests one of whose actions was told as the reply came (set_acts), with those actions as the model wrote them
     /// and their steps, and those of them the core accepted before their reply was in: those join the conversation once
     /// it is; one that breaks off is said in the next request (broken)
@@ -318,6 +340,7 @@ struct State {
     cancelled: GivenUp,
     today: String,
     size: (u32, u32),
+    displays: usize,
     summary: Compaction,
     steps: Steps,
     calls: Vec<Call>,
@@ -368,17 +391,18 @@ impl<F: Format> Shared<F> {
     }
 
     fn context<'a>(&'a self, st: &'a State) -> Context<'a> {
-        Context { s: &self.s, today: &st.today, size: st.size, model: self.client.model() }
+        Context { s: &self.s, effort: st.effort.as_deref().unwrap_or(&self.s.effort), today: &st.today, size: st.size,
+                  displays: st.displays, model: self.client.model() }
     }
 
     /// A question of the planner's own (a second look, a yes), asked with the lock let go: the answer can take as long
     /// as the client waits, and the main loop's cancel and accept take the lock meanwhile.
     fn question(&self, said: &str, url: &str) -> Result<Reply, Error> {
-        let (today, size) = {
+        let (today, size, displays, effort) = {
             let st = self.lock();
-            (st.today.clone(), st.size)
+            (st.today.clone(), st.size, st.displays, st.effort.clone().unwrap_or_else(|| self.s.effort.clone()))
         };
-        let c = Context { s: &self.s, today: &today, size, model: self.client.model() };
+        let c = Context { s: &self.s, effort: &effort, today: &today, size, displays, model: self.client.model() };
         self.format.question(self.client.as_ref(), &c, said, url)
     }
 
@@ -428,15 +452,18 @@ impl<F: Format> Shared<F> {
         out
     }
 
-    /// The messages after the conversation so far: with the screenshot, when it was taken (taken); the last call that
-    /// ran answered with how it ran where the runtime said (how_it_ran).
-    fn user(&self, st: &State, url: &str, list: &str, said: &Heard, history: &[Record], unfinished: &str, since: &Since)
-            -> Vec<Value> {
+    /// The messages after the conversation so far: with the screenshot, when it was taken (taken) and which display it
+    /// shows (`shown`, displays_said); the last call that ran answered with how it ran where the runtime said
+    /// (how_it_ran).
+    #[allow(clippy::too_many_arguments)]
+    fn user(&self, st: &State, url: &str, list: &str, said: &Heard, history: &[Record], unfinished: &str, since: &Since,
+            shown: &str) -> Vec<Value> {
         let broke = st.broken.as_ref().map_or(String::new(), |b| broke_off(&b.actions, &history[b.seen.min(history.len())..]));
         let history = &history[..st.broken.as_ref().map_or(history.len(), |b| b.seen.min(history.len()))];
-        let when = noted(&[&broke, &taken(since)]);
-        let Some(last) = st.turns.last() else {
-            return self.format.next(url, &[], &when, &laid_out(&[said.clone()], self.s.spoken, "")[0], list);
+        let when = noted(&[&broke, &taken(since), shown]);
+        let Some(last) = st.turns.last() else {     // the conversation's first: what came before it in front
+            return self.format.next(url, &[], &noted(&[&st.earlier, &when]), &laid_out(&[said.clone()], self.s.spoken, "")[0],
+                                    list);
         };
         let words = laid_out(&[last.heard.clone(), said.clone()], self.s.spoken, "")[1].clone();
         let calls = self.format.calls(&last.reply);
@@ -543,13 +570,17 @@ impl<F: Format> Shared<F> {
             let mut st = self.lock();
             if st.today.is_empty() {
                 st.today = screen_date(&req.observation);
-                st.size = sent;
             }
+            st.size = sent;                 // the instructions give the latest screenshot's: another display's differs
+            st.displays = req.observation.displays.all.len();     // a display plugged in later can be switched to
             let turns = std::mem::take(&mut st.turns);
             st.turns = st.summary.swap(turns).0;
             if starts_over(&st.turns, said.first, &st.summary) {
                 st.turns.clear();
                 st.summary.restart();
+            }
+            if let Some(h) = st.handed.take() {
+                st.earlier = handed_over(&h, &req.history, self.s.spoken);
             }
             let taken = st.steps.of(said.first);
             if taken >= self.s.max_calls {
@@ -562,7 +593,8 @@ impl<F: Format> Shared<F> {
             } else {
                 list
             };
-            let user = self.user(&st, &url, &list, &said, &req.history, &req.unfinished, &req.since);
+            let user = self.user(&st, &url, &list, &said, &req.history, &req.unfinished, &req.since,
+                                 &displays_said(&req.observation));
             self.format.collapse(&self.s, &mut st.turns);
             let mut conversation = self.conversation(&st, None);
             conversation.extend(user.iter().cloned());
@@ -572,6 +604,7 @@ impl<F: Format> Shared<F> {
         let mut between: Vec<Value> = Vec::new();
         let s = &req.observation.screen;
         let scale = (s.width.f() / sent.0 as f64, s.height.f() / sent.1 as f64, s.width.f(), s.height.f());
+        let labels = Labels::of(&req.observation, scale);
         let streams = self.acts.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         // The conversation goes into the request as it is, and is taken back out of it for a closer look's request:
         // copied for each request, a long one made a step's work, and its memory, twice what it needed.
@@ -589,7 +622,7 @@ impl<F: Format> Shared<F> {
             if let Some(folder) = &self.s.requests {
                 kept_request(folder, &req.request, &asked);
             }
-            let reader = if streams { self.format.act_reader(&self.s, scale.0, scale.1, scale.2, scale.3) } else { None };
+            let reader = if streams { self.format.act_reader(&self.s, &labels) } else { None };
             let grew = self.telling(&req.request, reader, stop, listed.iter().map(|e| (*e).clone()).collect());
             let r = self.client.send(&asked, Some(stop), Some(&grew));
             kept = match asked.get_mut(key).map(Value::take) {
@@ -623,6 +656,7 @@ impl<F: Format> Shared<F> {
         if CUT_SHORT.contains(&r.stop.as_str()) {
             return Err(Failed::Runtime(format!("{}'s reply ran out of tokens", self.format.who())));
         }
+        self.format.name_clicks(&mut r.content, &labels);    // the trace's record has the reply as it came
         let d = self.format.decide(&r.content, scale.0, scale.1, scale.2, scale.3)?;
         let d = Decision { step: d.step.map(|s| found_controls(s, &listed)), ..d };
         let user = if self.format.append_only() { user } else { without_controls(&user) };
@@ -741,7 +775,39 @@ impl<F: Format> Planner for HostedPlanner<F> {
         }
     }
 
-    fn check_yes(&self, c: &CheckYes) -> Result<bool, Failed> {
+    /// Its summary in words where it has one (a summary only the model's own API reads gives none), and each step the
+    /// conversation holds.
+    fn handover(&self) -> Handover {
+        let st = self.shared.lock();
+        let summary = noted(&[&st.earlier, &reply_text(&Value::Array(st.summary.head.clone()))]);
+        let steps = st.turns.iter().map(|t| Handed { heard: t.heard.clone(), said: reply_text(&Value::Array(t.reply.clone())),
+                                                     seen: t.seen }).collect();
+        Handover { summary, steps }
+    }
+
+    fn take_over(&self, earlier: Handover) {
+        self.shared.lock().handed = Some(earlier);
+    }
+
+    /// The effort, the most actions an act call takes (steps) and fast mode are taken as they are: each request reads
+    /// them. A format that takes no steps (Claude's) has nothing to change for them.
+    fn tune(&self, name: &str, value: &Value) -> bool {
+        let me = &self.shared;
+        match (name, value) {
+            ("effort", Value::String(effort)) => me.lock().effort = Some(effort.clone()),
+            ("steps", v) => {
+                let Some(n) = v.as_str().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0) else { return false };
+                me.format.set_most(n);
+            }
+            ("fast", Value::Bool(on)) => {
+                me.client.set_fast(*on);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn check_yes(&self, c: &CheckYes) -> Result<(bool, bool), Failed> {
         let me = &self.shared;
         let r = me.question(&yes_question(c), "").map_err(Failed::Client)?;
         me.record(&mut me.lock(), &c.request, &r, true);

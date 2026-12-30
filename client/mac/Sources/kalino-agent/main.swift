@@ -185,12 +185,19 @@ do {
     fail("\(error) (another port: --port N, and the same port in the core's --computer URL)")
 }
 #if os(macOS)
-/// Started by kalino start: gone with it, however it ends (the core names itself in KALINO_PARENT).
+/// Started by kalino start: gone with it, however it ends (the core names itself in KALINO_PARENT). The Mac's desktop
+/// ends as the app quits, so its recordings stop and the pages' controls are handed back (Ending), within 3 s.
 let parentWatch: DispatchSourceProcess? = ProcessInfo.processInfo.environment["KALINO_PARENT"]
     .flatMap { pid_t($0) }.flatMap { parent in
         guard parent > 1 else { return nil }
         let source = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .global())
-        source.setEventHandler { exit(0) }
+        source.setEventHandler {
+            if desktop is MacDesktop {
+                Ending.now(within: 3)
+            } else {
+                exit(0)
+            }
+        }
         source.resume()
         if getppid() != parent {                    // gone before the watch began
             exit(0)

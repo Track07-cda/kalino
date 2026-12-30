@@ -8,6 +8,7 @@ use crate::lang::{self, in_language, tr};
 use crate::protocol::{step_parts, Json, UNTIL};
 use crate::py;
 use fancy_regex::{Captures, Regex};
+use kalino_wire::display::{DISPLAY, FOLLOW, ISLAND, SWITCH};
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -148,7 +149,7 @@ pub fn model_now_line(name: &str) -> String {
 
 /// What the planner says after one request's max_calls steps: the user's "continue" goes on with it.
 pub fn steps_line(n: usize) -> String {
-    tr("That's {n} steps on this; say “continue” to keep going.", &[("n", &n.to_string())])
+    tr("{n} steps taken on this request; say “continue” to proceed.", &[("n", &n.to_string())])
 }
 
 /// How far a long reply (protocol's Long) has come: `text` written so far, the text to type when `typing`, else its
@@ -164,7 +165,7 @@ pub fn writing_line(text: &str, typing: bool, done: bool, cut: bool) -> String {
         } else if !text.is_empty() {
             tr("Wrote the reply: {chars} characters.", &[("chars", &chars)])
         } else {
-            tr("Worked it out.", &[])
+            tr("Step planned.", &[])
         };
     }
     if cut {
@@ -177,13 +178,13 @@ pub fn writing_line(text: &str, typing: bool, done: bool, cut: bool) -> String {
         };
     }
     if text.is_empty() {
-        return tr("Working this step out; it takes a while. What you say meanwhile I'll take once it's done.", &[]);
+        return tr("Planning this step; this may take a while. Anything said meanwhile is handled afterwards.", &[]);
     }
     if typing {
-        tr("Writing what to type: {lines} lines so far. What you say meanwhile I'll take once this step is done.",
+        tr("Writing text to type: {lines} lines so far. Anything said meanwhile is handled after this step.",
             &[("lines", &lines)])
     } else {
-        tr("Writing the reply: {chars} characters so far. What you say meanwhile I'll take once it's done.",
+        tr("Writing the reply: {chars} characters so far. Anything said meanwhile is handled afterwards.",
             &[("chars", &chars)])
     }
 }
@@ -191,13 +192,19 @@ pub fn writing_line(text: &str, typing: bool, done: bool, cut: bool) -> String {
 /// A long reply's line while it has only thought, nothing of it written yet: what the user says starts its step again,
 /// with their words (the core's thinking).
 pub fn thinking_line() -> String {
-    tr("Thinking this step over. Say something and I'll start again with it.", &[])
+    tr("Thinking about this step. Speak to restart it with your words.", &[])
 }
 
 /// A long reply's line once it is given up and its step goes on: the step is planned again (the user's words, another
 /// window in front, no answer in time).
 pub fn started_again_line() -> String {
-    tr("Starting this step again.", &[])
+    tr("Replanning this step.", &[])
+}
+
+/// The step of a reply none of whose calls could run (a click with no name, a call that cannot be read): it goes back
+/// to the model, told why, with the next picture.
+pub fn sent_back_line() -> String {
+    tr("Send the reply back to the model", &[])
 }
 
 /// The lines of a text as Python's str.splitlines cuts it: at a new line, a carriage return or both, and at the
@@ -233,9 +240,9 @@ pub fn last_lines(text: &str, n: usize, width: usize) -> String {
 /// Why the core stopped a run that goes round.
 pub fn round_line(p: usize, n: usize) -> String {
     if p == 1 {
-        tr("Did the same step {n} times in a row", &[("n", &n.to_string())])
+        tr("The same step ran {n} times in a row", &[("n", &n.to_string())])
     } else {
-        tr("Did the same {p} steps {n} times in a row", &[("p", &p.to_string()), ("n", &n.to_string())])
+        tr("The same {p} steps ran {n} times in a row", &[("p", &p.to_string()), ("n", &n.to_string())])
     }
 }
 
@@ -250,16 +257,16 @@ pub fn shown(said: &str) -> String {
 }
 
 pub fn spend_limit_line() -> String {
-    tr("Spending has reached the cap, so I stopped. Raise the cap to go on.", &[])
+    tr("Spending reached the cap. Stopped. Raise the cap to continue.", &[])
 }
 
 pub fn no_credit_line() -> String {
-    tr("The API says this account has no credit left: add credit with the provider, or pick another model in the \
-        menu. Stopping here.", &[])
+    tr("The API reports no remaining credit on this account: add credit with the provider, or choose another model in \
+        the menu. Stopped.", &[])
 }
 
 pub fn key_refused_line() -> String {
-    tr("The API does not take this key. Run kalino login in another terminal to give another, then ask again.", &[])
+    tr("The API rejected this key. Run kalino login in another terminal to enter another, then try again.", &[])
 }
 
 pub fn refused_line() -> String {
@@ -267,12 +274,12 @@ pub fn refused_line() -> String {
 }
 
 pub fn plan_limit_line() -> String {
-    tr("The ChatGPT plan's allowance for now is used up; stopping here.", &[])
+    tr("The ChatGPT plan's current allowance is used up. Stopped.", &[])
 }
 
 pub fn plan_refused_line() -> String {
-    tr("The ChatGPT plan doesn't let this app use it (it takes Plus or Pro, and allowing the plan when signing in); \
-        stopping here.", &[])
+    tr("The ChatGPT plan does not allow this app (it requires Plus or Pro, and allowing the plan when signing in). \
+        Stopped.", &[])
 }
 
 /// What kept a model from answering, as protocol's Planned.error names it to the core. Any other error there is one
@@ -300,14 +307,14 @@ impl Trouble {
 /// hosted model.
 pub fn trouble_line(trouble: &str, server: &str) -> String {
     match trouble {
-        Trouble::NETWORK => tr("The network did not come back", &[]),
-        Trouble::DOWN => tr("Nothing answers at {server}", &[("server", server)]),
-        Trouble::TIMEOUT => tr("The model did not answer", &[]),
-        Trouble::BUSY => tr("The model's side is too busy", &[]),
-        Trouble::BROKE => tr("The model's side failed", &[]),
-        Trouble::KEY => tr("The key was not taken", &[]),
-        Trouble::BLIND => tr("This model cannot see screenshots", &[]),
-        _ => tr("The model gave no usable answer", &[]),
+        Trouble::NETWORK => tr("The network did not recover", &[]),
+        Trouble::DOWN => tr("{server} is not responding", &[("server", server)]),
+        Trouble::TIMEOUT => tr("The model did not respond", &[]),
+        Trouble::BUSY => tr("The model service is busy", &[]),
+        Trouble::BROKE => tr("The model service failed", &[]),
+        Trouble::KEY => tr("The key was rejected", &[]),
+        Trouble::BLIND => tr("This model cannot read screenshots", &[]),
+        _ => tr("The model returned no usable answer", &[]),
     }
 }
 
@@ -316,11 +323,11 @@ pub fn trouble_line(trouble: &str, server: &str) -> String {
 pub fn again_line(trouble: &str, seconds: f64, server: &str) -> Option<String> {
     let n = (seconds.round_ties_even() as i64).to_string();
     Some(match trouble {
-        Trouble::NETWORK => tr("The network is down; I will go on once it is back.", &[]),
-        Trouble::DOWN => tr("Nothing answers at {server}. I will go on once your model server is up.", &[("server", server)]),
-        Trouble::TIMEOUT => tr("The model has not answered in {seconds} seconds; asking it once more.", &[("seconds", &n)]),
-        Trouble::BUSY => tr("The model's side is too busy; trying again in {seconds} seconds.", &[("seconds", &n)]),
-        Trouble::BROKE => tr("The model's side failed; trying again in {seconds} seconds.", &[("seconds", &n)]),
+        Trouble::NETWORK => tr("The network is down; Kalino will continue when it is back.", &[]),
+        Trouble::DOWN => tr("{server} is not responding. Kalino will continue once your model server is up.", &[("server", server)]),
+        Trouble::TIMEOUT => tr("No response from the model in {seconds} seconds; retrying.", &[("seconds", &n)]),
+        Trouble::BUSY => tr("The model service is busy; retrying in {seconds} seconds.", &[("seconds", &n)]),
+        Trouble::BROKE => tr("The model service failed; retrying in {seconds} seconds.", &[("seconds", &n)]),
         _ => return None,
     })
 }
@@ -331,18 +338,18 @@ pub fn gave_up_line(trouble: &str, server: &str) -> String {
         return key_refused_line();
     }
     if trouble == Trouble::BLIND {
-        return tr("This model cannot see screenshots, so it cannot work here. Run kalino login in another terminal to \
-                   pick one that can, then ask again.", &[]);
+        return tr("This model cannot read screenshots, so it cannot be used here. Run kalino login in another terminal \
+                   to choose one that can, then try again.", &[]);
     }
     let how = match trouble {
-        Trouble::NETWORK => tr("Say “continue” once it is back.", &[]),
+        Trouble::NETWORK => tr("Say “continue” when the network is back.", &[]),
         Trouble::DOWN => tr("Start your model server, then say “continue”.", &[]),
         Trouble::TIMEOUT if !server.is_empty() => {
-            tr("See whether {server} still runs, then say “continue”.", &[("server", server)])
+            tr("Check that {server} is still running, then say “continue”.", &[("server", server)])
         }
         _ => tr("Say “continue” to try again, or run kalino login in another terminal to pick another model.", &[]),
     };
-    tr("{what}, so I stopped. {how}", &[("what", &trouble_line(trouble, server)), ("how", &how)])
+    tr("{what}. Stopped. {how}", &[("what", &trouble_line(trouble, server)), ("how", &how)])
 }
 
 /// What a word is about, after it: ": " and the names, as the user's language writes it.
@@ -375,11 +382,6 @@ impl Who {
 
 /// A paid API's model Kalino has no prices for: its spending is counted at the highest prices Kalino knows
 /// (spend's highest), so the cap still holds.
-pub fn unpriced_line(model: &str) -> String {
-    tr("Kalino has no prices for {model}, so its spending is counted at the highest prices it knows; it most likely \
-        costs less", &[("model", model)])
-}
-
 pub fn sign_in_failed_line(why: &str) -> String {
     tr("Not signed in: {why}", &[("why", why)])
 }
@@ -571,6 +573,11 @@ fn words_of(k: &str, a: &Json) -> String {
         },
         "mouse_down" => tr("Press the mouse button", &[]),
         "mouse_up" => tr("Release the mouse button", &[]),
+        SWITCH => match a.get(DISPLAY).map(py::int_of) {
+            Some(Ok(FOLLOW)) => tr("Switch to the front window's display", &[]),
+            _ => tr("Switch to display {n}", &[("n", &arg(a, DISPLAY, ""))]),
+        },
+        ISLAND => tr("Move the island to display {n}", &[("n", &arg(a, DISPLAY, ""))]),
         other => other.to_string(),
     }
 }

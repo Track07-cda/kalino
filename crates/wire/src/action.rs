@@ -1,9 +1,19 @@
-//! One action as the host sends it: {"kind": ..., "target": ..., "args": {...}, "window": ...}, the fields of the core's
-//! Action that say what to do, and for one that presses keys the window they are for (none: any). Geometry is in the screen's logical units (what Windows calls device-independent pixels)
-//! from the primary screen's top left.
+//! One action as the host sends it: {"kind": ..., "target": ..., "args": {...}, "window": ..., "display": ...}, the
+//! fields of the core's Action that say what to do, for one that presses keys the window they are for (none: any), and
+//! the display its points are on. Points are in that display's logical units (what Windows calls device-independent
+//! pixels) from its top left, as its picture has them (display.rs).
 
+use crate::display::{DISPLAY, ISLAND, SWITCH};
 use crate::wire::{self, bad, Error, Json};
 use serde_json::Value;
+
+/// Keys that act on what was just typed (an autocomplete list's Enter, Tab, arrows).
+pub const TAKES_TYPING: [&str; 5] = ["enter", "return", "tab", "up", "down"];
+
+/// Whether a combo is one of TAKES_TYPING.
+pub fn takes_typing(combo: &str) -> bool {
+    TAKES_TYPING.contains(&combo.trim().to_lowercase().as_str())
+}
 
 #[derive(Clone, Debug)]
 pub struct Action {
@@ -12,15 +22,20 @@ pub struct Action {
     pub args: Json,
     /// the window its keys are for, as /focus names windows: it runs only with that window in front ("" for any)
     pub window: String,
+    /// the display its points are on, by its id (display::DISPLAY): the one the picture the host decided on was of ("":
+    /// the display of the agent's last reading)
+    pub display: String,
 }
 
 /// The kinds of action, every one the agents run. The last five of the first twelve act on what the screen shows, in
 /// screen pixels: click (x, y, optional button left|right|middle and count 1 to 3), move (x, y), drag (to x, y from
 /// where the pointer is), type (text at the focus), scroll (amount, up is positive; optional axis "h"), and wait
 /// (seconds). seq runs several of the others one after another as one action (a reply that made several calls): args
-/// {"steps": [{"kind": ..., "args": {...}}, ...]}, read through steps here and the core's step_parts.
+/// {"steps": [{"kind": ..., "args": {...}}, ...]}, read through steps here and the core's step_parts. switch_display
+/// has the pictures after it show another display (display::SWITCH); move_island moves Kalino's own island
+/// (display::ISLAND).
 pub const KINDS: &[&str] = &["activate_app", "open_with", "press", "select", "set_value", "keys", "click", "move",
-    "drag", "type", "scroll", "wait", "key_down", "key_up", "mouse_down", "mouse_up", "seq"];
+    "drag", "type", "scroll", "wait", "key_down", "key_up", "mouse_down", "mouse_up", "seq", SWITCH, ISLAND];
 
 /// The args each kind needs. A click, mouse_down or mouse_up without x and y happens where the pointer is.
 pub fn needs(kind: &str) -> &'static [&'static str] {
@@ -33,6 +48,7 @@ pub fn needs(kind: &str) -> &'static [&'static str] {
         "scroll" => &["amount"],
         "wait" => &["seconds"],
         "key_down" | "key_up" => &["key"],
+        SWITCH | ISLAND => &[DISPLAY],
         _ => &[],
     }
 }
@@ -62,7 +78,7 @@ pub fn targeted(kind: &str) -> bool {
 
 impl Action {
     pub fn new(kind: &str, target: &str, args: Json) -> Action {
-        Action { kind: kind.into(), target: target.into(), args, window: String::new() }
+        Action { kind: kind.into(), target: target.into(), args, window: String::new(), display: String::new() }
     }
 
     fn loose(v: &Value) -> Option<Action> {
@@ -70,6 +86,7 @@ impl Action {
         let mut a = Action::new(d.get("kind")?.as_str().unwrap_or(""), d.get("target").and_then(Value::as_str).unwrap_or(""),
             d.get("args").and_then(Value::as_object).cloned().unwrap_or_default());
         a.window = d.get("window").and_then(Value::as_str).unwrap_or("").into();
+        a.display = d.get(DISPLAY).and_then(Value::as_str).unwrap_or("").into();
         Some(a)
     }
 

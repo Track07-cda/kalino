@@ -5,7 +5,6 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use serde_json::Value;
 
 /// The test run's home, Kalino's folder in it (.kalino), and the folders earlier versions kept things in (.config,
 /// .local/share, .cache) in it too, set once for the process; the user's language English.
@@ -127,81 +126,5 @@ fn against(schema: &serde_json::Value, s: &serde_json::Value, m: &serde_json::Va
     None
 }
 
-/// The lines the menus and the window are told otherwise than the Python kalino tells them, on purpose (short, as an
-/// app names things): Python's line, with {names} for its values, and this kalino's, None where this one says
-/// nothing. A test comparing with what Python recorded reads the record through renamed.
-pub const RENAMED: &[(&str, Option<&str>)] = &[
-    ("A new conversation, from the next request on", Some("New conversation")),
-    ("Kalino {version} is in place; it starts again", Some("Updated to {version}; restarting")),
-    ("Logged out. To go on: {how}.", Some("Signed out")),
-    ("OpenAI (your ChatGPT plan)", Some("ChatGPT plan")),
-    ("Sign in to ChatGPT in the browser, allow it, then come back here", Some("Sign in with ChatGPT")),
-    ("Signed in as {email}, but the plan lists no model to use", Some("No models on this plan")),
-    ("Signed in as {email}. The model is now {name}; Pick a model in the menu changes it", Some("Signed in as {email}")),
-    ("spent ${spent} of ${cap}", Some("${spent} / ${cap}")),
-    ("still to fill in: {fields}", Some("missing: {fields}")),
-    ("The model is now {name}, from the next request on", Some("Switched to {name}")),
-    ("Stopped before Kalino was ready: what you typed then was not sent", Some("Stopped; not sent")),
-    ("That key has a space, a line break or the like in it. Copy it again.", Some("Invalid key")),
-    ("The spending cap is a sum in US dollars, such as 5; {given} is not one", Some("Enter an amount in US dollars")),
-    ("The voice models are here: Kalino hears you from its next start", Some("Voice ready; restart Kalino to use it")),
-    ("The voice models are here: Kalino starts again to hear you", Some("Voice ready; restarting")),
-    ("This sign-in did not allow this app to use the ChatGPT plan (it takes Plus or Pro, and agreeing on the consent \
-      page)", Some("No ChatGPT plan on this account")),
-    ("none yet, pick one below", Some("not selected")),
-    ("your ChatGPT account", Some("ChatGPT account")),
-    ("{host} on this computer", Some("{host} (this computer)")),
-    ("{host}, the address set for {provider}", Some("{host}")),
-    ("{provider} is not signed in", Some("{provider}: not signed in")),
-    ("{where} (over http, not encrypted)", Some("{where} (not encrypted)")),
-];
-
-/// What Python recorded (`v`), each string in it as this kalino says it (RENAMED): a whole line renamed, its values
-/// renamed in turn, and a line with no {names} renamed where it is part of another; a line this one does not say is
-/// left out of a list.
-pub fn renamed(v: &Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(renamed_line(s).unwrap_or_default()),
-        Value::Array(a) => Value::Array(a.iter().filter(|x| !matches!(x, Value::String(s) if renamed_line(s).is_none()))
-                                            .map(renamed).collect()),
-        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), renamed(x))).collect()),
-        other => other.clone(),
-    }
-}
-
-fn renamed_line(line: &str) -> Option<String> {
-    for (python, mine) in RENAMED {
-        if let Some(values) = fitted(python, line) {
-            let mut out = (*mine)?.to_string();
-            for (name, value) in values {
-                out = out.replace(&format!("{{{name}}}"), &renamed_line(&value).unwrap_or_default());
-            }
-            return Some(out);
-        }
-    }
-    let mut out = line.to_string();
-    for (python, mine) in RENAMED {
-        if let Some(mine) = mine.filter(|_| !python.contains('{')) {
-            out = out.replace(python, mine);
-        }
-    }
-    Some(out)
-}
-
-/// The values of `template`'s {names} where `line` is it with them filled in.
-fn fitted(template: &str, line: &str) -> Option<Vec<(String, String)>> {
-    match template.find('{') {
-        None => (template == line).then(Vec::new),
-        Some(at) => {
-            let (before, rest) = template.split_at(at);
-            let close = rest.find('}')?;
-            let (name, after) = (&rest[1..close], &rest[close + 1..]);
-            let line = line.strip_prefix(before)?;
-            (0..=line.len()).filter(|&i| line.is_char_boundary(i)).find_map(|i| {
-                let mut values = fitted(after, &line[i..])?;
-                values.insert(0, (name.to_string(), line[..i].to_string()));
-                Some(values)
-            })
-        }
-    }
-}
+// The lines this kalino says otherwise than Python's record, and the record read through them: tests/rust/renamed.rs,
+// which every crate's tests share.

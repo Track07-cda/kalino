@@ -13,7 +13,7 @@ Kalino is a core and, on each computer, an agent with a window.
 | [client/mac](../client/mac) | The Mac agent, in Swift: the screen, the mouse and keys, the menu bar, the window |
 | [client/win](../client/win) | The Windows agent, in Rust |
 | [client/linux](../client/linux) | The Linux agent, in Rust |
-| [client/tauri](../client/tauri) | The window on Linux: a web view and the tray |
+| [client/tauri](../client/tauri) | The window on Linux and Windows: a web view, and the tray on Linux |
 | [client/ui](../client/ui) | The window's page, in Svelte, shared by every platform |
 | [protocol](../protocol) | The messages between the core, the agents and the window |
 | [tests](../tests) | Tests of the window and of how an agent talks to it |

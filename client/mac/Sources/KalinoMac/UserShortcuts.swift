@@ -54,5 +54,77 @@ enum UserShortcuts {
         let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         return set(app: app).contains { Keys.presses(combo, $0.keys) }
     }
+
+    /// Seconds the apps' menus are read for, at most, to find who presses a combination.
+    static let menusFor = 4.0
+    /// The attributes of a menu element read at once: its key equivalent, its title and what is under it.
+    private static let asked = [kAXMenuItemCmdCharAttribute, kAXMenuItemCmdVirtualKeyAttribute,
+                                kAXMenuItemCmdModifiersAttribute, kAXTitleAttribute, kAXChildrenAttribute] as CFArray
+
+    /// The apps with menus running now, the one in front first, Kalino left out: their process ids and names. On the
+    /// main thread.
+    static func apps() -> [(pid: pid_t, name: String)] {
+        let me = ProcessInfo.processInfo.processIdentifier, front = NSWorkspace.shared.frontmostApplication
+        return NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.processIdentifier != me }
+            .sorted { a, _ in a == front }
+            .map { ($0.processIdentifier, $0.localizedName ?? "") }
+    }
+
+    /// Who presses `clash` besides Kalino: macOS (a system shortcut that is on, or one the user set for a menu item in
+    /// every app), or one of `apps` (apps()), by its name and the menu item's; nil for none. Reads the apps' menus:
+    /// not on the main thread.
+    static func user(of clash: Clash, apps: [(pid: pid_t, name: String)]) -> (app: String, item: String)? {
+        let hot = UserDefaults.standard.persistentDomain(forName: "com.apple.symbolichotkeys")?["AppleSymbolicHotKeys"]
+            as? [String: Any] ?? [:]
+        if !clash.system(hot, defaults: system.map { ($0.id, $0.keys) }).isEmpty {
+            return ("macOS", "")
+        }
+        if let item = set(app: nil).first(where: { Keys.written($0.keys).flatMap(Clash.init(combo:)) == clash }) {
+            return ("macOS", item.title)
+        }
+        let until = monotonic() + menusFor
+        for app in apps where monotonic() < until {
+            let root = AXUIElementCreateApplication(app.pid)
+            AXUIElementSetMessagingTimeout(root, 0.3)
+            var bar: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(root, kAXMenuBarAttribute as CFString, &bar) == .success,
+                  let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else {
+                continue
+            }
+            if let item = item(of: clash, under: bar as! AXUIElement, depth: 0, until: until) {
+                return (app.name, item)
+            }
+        }
+        return nil
+    }
+
+    /// The title of the menu item under `el` whose key equivalent is `clash`, menus and submenus looked through.
+    private static func item(of clash: Clash, under el: AXUIElement, depth: Int, until: Double) -> String? {
+        var got: CFArray?
+        guard depth < 7, monotonic() < until,
+              AXUIElementCopyMultipleAttributeValues(el, asked, [], &got) == .success,
+              let values = got as? [Any], values.count == 5 else {
+            return nil
+        }
+        let value = { (i: Int) -> Any? in CFGetTypeID(values[i] as CFTypeRef) == AXValueGetTypeID() ? nil : values[i] }
+        let char = value(0) as? String, key = (value(1) as? NSNumber)?.intValue
+        if char != nil || key != nil,
+           Clash(menuChar: char, virtualKey: key, modifiers: (value(2) as? NSNumber)?.intValue ?? 0) == clash {
+            return value(3) as? String ?? ""
+        }
+        for child in value(4) as? [AXUIElement] ?? [] {
+            if let found = item(of: clash, under: child, depth: depth + 1, until: until) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// What the user is told of keys someone else presses (user(of:)).
+    static func said(_ keys: String, _ user: (app: String, item: String)) -> String {
+        user.item.isEmpty ? Lang.tr("{keys} is used by {app}", ["keys": keys, "app": user.app])
+            : Lang.tr("{keys} is used by {app} ({item})", ["keys": keys, "app": user.app, "item": user.item])
+    }
 }
 #endif

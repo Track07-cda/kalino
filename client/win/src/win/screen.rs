@@ -1,52 +1,99 @@
-//! The primary screen: its size in pixels and in logical units, a grab of it (GDI's BitBlt, layered windows
-//! included, the agent's own overlay left out by its display affinity), and the picture the host gets: one pixel a
-//! logical unit, the pointer drawn in where it is.
+//! The displays: each monitor, its box in pixels of the virtual screen (the agent is aware of each monitor's dpi, so
+//! Windows gives every position in pixels) and its scale; a grab of one (GDI's BitBlt, layered windows included, the
+//! agent's own overlay left out by its display affinity), and the picture the host gets: one pixel a logical unit, the
+//! pointer drawn in where it is.
 
+use crate::display::Display;
 use crate::frame::{shrink, Frame, Region};
 use crate::wire::{unable, Error};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use windows::core::w;
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::core::{w, BOOL};
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// The primary screen's size in pixels.
-pub fn pixels() -> (i32, i32) {
-    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+/// How many pixels make one logical unit on a monitor (1.25 at 120 dpi).
+fn scale_of(m: HMONITOR) -> f64 {
+    let (mut x, mut y) = (96u32, 96u32);
+    if unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_err() || x == 0 {
+        return 1.0;
+    }
+    x as f64 / 96.0
 }
 
-/// How many pixels make one logical unit on the primary screen (1.25 at 120 dpi).
+/// How many pixels make one logical unit on the primary screen, the tray's.
 pub fn scale() -> f64 {
+    scale_of(unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) })
+}
+
+/// A monitor as a display: its device name, its box and its scale; the desktop's units are pixels, so a logical unit
+/// is its scale of them.
+fn display_of(m: HMONITOR) -> Option<Display> {
+    let size = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let mut info = MONITORINFOEXW { monitorInfo: MONITORINFO { cbSize: size, ..Default::default() },
+                                    ..Default::default() };
+    if !unsafe { GetMonitorInfoW(m, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool() {
+        return None;
+    }
+    let r = info.monitorInfo.rcMonitor;
+    let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+    let s = scale_of(m);
+    Some(Display { id: String::from_utf16_lossy(&info.szDevice[..end]), x: r.left.into(), y: r.top.into(),
+                   w: (r.right - r.left).into(), h: (r.bottom - r.top).into(), unit: s, scale: s,
+                   main: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 })
+}
+
+/// The monitors as they are now.
+pub fn displays() -> Vec<Display> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> BOOL {
+        unsafe { (*(found.0 as *mut Vec<HMONITOR>)).push(m) };
+        BOOL(1)
+    }
+    let mut found: Vec<HMONITOR> = Vec::new();
     unsafe {
-        let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let (mut x, mut y) = (96u32, 96u32);
-        if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_err() || x == 0 {
-            return 1.0;
-        }
-        x as f64 / 96.0
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut found as *mut Vec<HMONITOR> as isize));
+    }
+    found.into_iter().filter_map(display_of).collect()
+}
+
+/// The virtual screen, every monitor's box together: its top left and size in pixels.
+pub fn virtual_screen() -> (i32, i32, i32, i32) {
+    unsafe {
+        (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN),
+         GetSystemMetrics(SM_CYVIRTUALSCREEN))
     }
 }
 
-/// The primary screen's size in logical units, the space actions are in.
-pub fn logical() -> (f64, f64) {
-    let (w, h) = pixels();
-    let s = scale();
-    ((w as f64 / s).round(), (h as f64 / s).round())
+/// A display's box in whole pixels: its left, top, width and height.
+pub fn pixels_of(on: &Display) -> (i32, i32, i32, i32) {
+    (on.x.round() as i32, on.y.round() as i32, (on.w.round() as i32).max(1), (on.h.round() as i32).max(1))
 }
 
-/// The taskbar's strip of the primary screen; None when it does not show (it hides itself, or a window is over it).
-pub fn taskbar() -> Option<Region> {
-    unsafe {
-        let bar = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+/// The taskbar's strip on a display (the primary one's, or one of the others'), in the pixels of its picture; None
+/// when it does not show there (it hides itself, or a window is over it).
+pub fn taskbar(on: &Display) -> Option<Region> {
+    let (ox, oy, ow, oh) = pixels_of(on);
+    let mut after = None;
+    loop {
+        let class = if on.main { w!("Shell_TrayWnd") } else { w!("Shell_SecondaryTrayWnd") };
+        let bar = unsafe { FindWindowExW(None, after, class, None) }.ok()?;
+        after = Some(bar);
         let mut r = RECT::default();
-        GetWindowRect(bar, &mut r).ok()?;
-        let middle = WindowFromPoint(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 });
-        if GetAncestor(middle, GA_ROOT) != bar {
+        if unsafe { GetWindowRect(bar, &mut r) }.is_err() {
+            continue;
+        }
+        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        if !(ox..ox + ow).contains(&cx) || !(oy..oy + oh).contains(&cy) {
+            continue;                                       // another monitor's
+        }
+        let middle = unsafe { WindowFromPoint(POINT { x: cx, y: cy }) };
+        if unsafe { GetAncestor(middle, GA_ROOT) } != bar {
             return None;
         }
-        Region::at(r.left.into(), r.top.into(), (r.right - r.left).into(), (r.bottom - r.top).into())
+        return Region::at((r.left - ox).into(), (r.top - oy).into(), (r.right - r.left).into(),
+                          (r.bottom - r.top).into());
     }
 }
 
@@ -85,7 +132,11 @@ impl Dib {
         }
     }
 
-    pub fn pixels(&self) -> &mut [u8] {
+    pub fn pixels(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) }
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) }
     }
 }
@@ -110,9 +161,9 @@ impl Screen {
         Screen { dib: Mutex::new(None), cursors: Mutex::new(HashMap::new()) }
     }
 
-    /// The screen now, without the pointer, in pixels.
-    pub fn grab(&self) -> Result<Frame, Error> {
-        let (w, h) = pixels();
+    /// A display now, without the pointer, in its pixels.
+    pub fn grab(&self, on: &Display) -> Result<Frame, Error> {
+        let (x, y, w, h) = pixels_of(on);
         let mut slot = self.dib.lock().unwrap();
         if slot.as_ref().map_or(true, |d| d.w != w || d.h != h) {
             *slot = None;
@@ -121,7 +172,7 @@ impl Screen {
         let d = slot.as_ref().unwrap();
         unsafe {
             let screen = GetDC(None);
-            let done = BitBlt(d.dc, 0, 0, w, h, Some(screen), 0, 0, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
+            let done = BitBlt(d.dc, 0, 0, w, h, Some(screen), x, y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
             ReleaseDC(None, screen);
             let _ = GdiFlush();
             if let Err(e) = done {
@@ -131,10 +182,9 @@ impl Screen {
         Frame::new(w as usize, h as usize, d.pixels().to_vec()).map_err(Error::Unable)
     }
 
-    /// The screen as it was last grabbed; black when it has not been at its size now; an error when the screen has no
-    /// size now.
-    pub fn last(&self) -> Result<Frame, Error> {
-        let (w, h) = pixels();
+    /// A display as it was last grabbed; black when it has not been at its size; an error when it has no size.
+    pub fn last(&self, on: &Display) -> Result<Frame, Error> {
+        let (_, _, w, h) = pixels_of(on);
         let pixels = match self.dib.lock().unwrap().as_ref().filter(|d| (d.w, d.h) == (w, h)) {
             Some(d) => d.pixels().to_vec(),
             None => vec![0; (w * h * 4) as usize],
@@ -142,15 +192,15 @@ impl Screen {
         Frame::new(w as usize, h as usize, pixels).map_err(Error::Unable)
     }
 
-    /// The picture the host gets: one pixel a logical unit (or `width` pixels wide when that is narrower), the
-    /// pointer drawn in.
-    pub fn composed(&self, f: &Frame, width: usize) -> Result<Frame, Error> {
-        let s = scale();
-        let logical = ((f.width as f64 / s).round() as usize).max(1);
+    /// The picture the host gets of a display: one pixel a logical unit (or `width` pixels wide when that is
+    /// narrower), the pointer drawn in.
+    pub fn composed(&self, f: &Frame, on: &Display, width: usize) -> Result<Frame, Error> {
+        let logical = (on.size().0 as usize).max(1);
         let target = if width > 0 && width < logical { width } else { logical };
         let mut picture = shrink(f, target);
         let s = picture.width as f64 / f.width as f64;
-        self.draw_pointer(&mut picture, s);
+        let (x, y, _, _) = pixels_of(on);
+        self.draw_pointer(&mut picture, s, (x, y));
         Ok(picture)
     }
 
@@ -182,8 +232,8 @@ impl Screen {
     }
 
     /// The pointer as Windows draws it (arrows, the I-beam that inverts what is under it, hands), at `s` picture
-    /// pixels a screen pixel.
-    fn draw_pointer(&self, p: &mut Frame, s: f64) {
+    /// pixels a screen pixel, on a picture whose top left is the screen's pixel `origin`.
+    fn draw_pointer(&self, p: &mut Frame, s: f64, origin: (i32, i32)) {
         unsafe {
             let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
             if GetCursorInfo(&mut ci).is_err() || ci.flags.0 & CURSOR_SHOWING.0 == 0 || ci.hCursor.is_invalid() {
@@ -191,11 +241,10 @@ impl Screen {
             }
             let Some(((hx, hy), (cw, ch))) = self.cursor(ci.hCursor) else { return };
             let (w, h) = (((cw as f64) * s).round().max(1.0) as i32, ((ch as f64) * s).round().max(1.0) as i32);
-            let x = ((ci.ptScreenPos.x - hx) as f64 * s).round() as i32;
-            let y = ((ci.ptScreenPos.y - hy) as f64 * s).round() as i32;
-            let Ok(patch) = Dib::new(w, h) else { return };
+            let x = ((ci.ptScreenPos.x - hx - origin.0) as f64 * s).round() as i32;
+            let y = ((ci.ptScreenPos.y - hy - origin.1) as f64 * s).round() as i32;
+            let Ok(mut patch) = Dib::new(w, h) else { return };
             let (pw, ph) = (p.width as i32, p.height as i32);
-            let area = patch.pixels();
             let copy = |area: &mut [u8], pic: &mut [u8], into_patch: bool| {
                 for row in 0..h {
                     let py = y + row;
@@ -216,10 +265,10 @@ impl Screen {
                     }
                 }
             };
-            copy(area, &mut p.pixels, true);
+            copy(patch.pixels_mut(), &mut p.pixels, true);
             if DrawIconEx(patch.dc, 0, 0, HICON(ci.hCursor.0), w, h, 0, None, DI_NORMAL).is_ok() {
                 let _ = GdiFlush();
-                copy(patch.pixels(), &mut p.pixels, false);
+                copy(patch.pixels_mut(), &mut p.pixels, false);
             }
         }
     }

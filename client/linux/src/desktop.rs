@@ -8,8 +8,8 @@ use crate::screen::Screen;
 use kalino_agent_core::{
     action::Action,
     app::App,
-    controls,
     desktop::Desktop,
+    display::Display,
     frame::Frame,
     hand::obj,
     picture::{encode, Format},
@@ -17,7 +17,6 @@ use kalino_agent_core::{
     wire::{unable, Error, Json},
 };
 use serde_json::{json, Value};
-use std::process::{Command, Stdio};
 use std::sync::{atomic::Ordering::SeqCst, Arc, OnceLock};
 use std::time::Duration;
 
@@ -44,8 +43,28 @@ impl Desktop for Linux {
     fn redraws(&self) -> Option<Arc<Redraws>> {
         self.screen.redraws.clone()
     }
-    fn grab(&self) -> Result<Frame, Error> {
-        self.screen.grab()
+    fn displays(&self) -> Vec<Display> {
+        self.screen.displays()
+    }
+    /// The active window, where it is not one of the agent's own; else as every desktop finds it (the focused one
+    /// listed, or the frontmost).
+    fn front(&self) -> Option<[f64; 4]> {
+        let active = self.screen.active();
+        if active > 1 && active != self.screen.root && !self.screen.mine(active) {
+            if let Some(b) = self.screen.place(active) {
+                return Some(b);
+            }
+        }
+        let windows = self.windows();
+        let w = self.focused(&windows)?;
+        let n = |k: &str| w[k].as_f64();
+        Some([n("x")?, n("y")?, n("w")?, n("h")?])
+    }
+    fn pointer(&self) -> Option<(f64, f64)> {
+        self.screen.pointer()
+    }
+    fn grab(&self, on: &Display) -> Result<Frame, Error> {
+        self.screen.grab(on)
     }
     fn perform(&self, a: &Action) -> Result<(), Error> {
         if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
@@ -69,8 +88,8 @@ impl Desktop for Linux {
         }
         r
     }
-    fn composed(&self, f: &Frame, width: usize) -> Result<Frame, Error> {
-        Ok(self.screen.compose(f, width))
+    fn composed(&self, f: &Frame, on: &Display, width: usize) -> Result<Frame, Error> {
+        Ok(self.screen.compose(f, on, width))
     }
     fn encode(&self, f: &Frame, fmt: Format) -> Result<Vec<u8>, Error> {
         encode(f, fmt).map_err(Error::Unable)
@@ -110,13 +129,12 @@ impl Desktop for Linux {
             .unwrap_or_default();
         Some(self.access.read(x, y, title, None))
     }
-    /// A reach that covers the screen reads the window with the keyboard's focus whole
-    /// (controls::covers), from any point, NO_POINT too; never one of the agent's own.
-    fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>) -> Option<Value> {
+    /// A reach that covers the display in use (`whole`) reads the window with the keyboard's focus whole, from any
+    /// point, NO_POINT too; never one of the agent's own.
+    fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>, whole: bool) -> Option<Value> {
         let windows = self.windows();
         let (sw, sh, _) = self.screen();
         let empty = || Some(json!({"near":[],"ms":0}));
-        let whole = controls::covers(x.into(), y.into(), reach.into(), sw, sh);
         let found = if whole {
             self.focused(&windows)
         } else {
@@ -165,23 +183,19 @@ impl Desktop for Linux {
         }
         Some(answer)
     }
-    fn screen(&self) -> (f64, f64, f64) {
-        let (w, h) = self.screen.size().unwrap_or_default();
-        (w.into(), h.into(), 1.)
-    }
     fn health(&self) -> Json {
         obj(
             json!({"platform":"Linux","apps":true,"dock":apps::dock(),"input":"xtest","missing":[],
             "permissions":{"screen":true,"input":true,"microphone":self.has_microphone()}}),
         )
     }
-    fn show(&self, what: &Json) {
+    fn show(&self, what: &Json, _on: &Display) {
         if let Some(app) = self.app.get() {
             app.show(what)
         }
     }
     fn open(&self, url: &str) -> bool {
-        Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+        apps::browse(url)
     }
     fn has_microphone(&self) -> bool {
         audio::has_microphone()
@@ -198,12 +212,17 @@ impl Desktop for Linux {
 }
 
 impl Linux {
-    /// The focused window; where that is none listed (a popup of its own has the focus), the frontmost one; never one
-    /// of the agent's own.
+    /// The X screen's size in its pixels: the whole root, every display on it.
+    fn screen(&self) -> (f64, f64, f64) {
+        let (w, h) = self.screen.size().unwrap_or_default();
+        (w.into(), h.into(), 1.)
+    }
+
+    /// The focused window; where that is none listed (a popup of its own has the focus, or Kalino's window has it:
+    /// Screen::focus), the frontmost one.
     fn focused<'w>(&self, windows: &'w [Value]) -> Option<&'w Value> {
         let (focused, _) = self.focus();
-        let listed = windows.iter().filter(|w| !mine(w));
-        listed.clone().find(|w| w["id"] == focused.as_str()).or_else(|| listed.clone().next())
+        windows.iter().find(|w| w["id"] == focused.as_str()).or_else(|| windows.first())
     }
 
     /// An action on a control of the list, found again by its ref (the action's target, Access::act): a click where
@@ -228,17 +247,13 @@ impl Linux {
     }
 }
 
-/// Whether a window is one of the agent's own.
-fn mine(w: &&Value) -> bool {
-    w["pid"].as_u64() == Some(std::process::id().into())
-}
-
-/// Whether a click at (x, y) lands in the window of that title: the first window there, front to back, the agent's own
-/// looked through (a click goes through them).
+/// Whether a click at (x, y) lands in the window of that title: the first window there, front to back (the agent's
+/// own are none of them: a click goes through them).
 fn lands(windows: &[Value], x: f64, y: f64, title: &str) -> bool {
-    windows.iter().filter(|w| !mine(w)).find(|w| holds(w, x as i64, y as i64)).map_or(false, |w| w["title"] == title)
+    windows.iter().find(|w| holds(w, x as i64, y as i64)).map_or(false, |w| w["title"] == title)
 }
 
+/// The first window at (x, y), front to back.
 fn front(windows: &[Value], x: i32, y: i32) -> Option<&Value> {
     windows.iter().find(|w| holds(w, x.into(), y.into()))
 }

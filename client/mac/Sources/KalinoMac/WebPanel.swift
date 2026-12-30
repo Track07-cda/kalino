@@ -12,9 +12,8 @@ import WebKit
 /// move and resize. Each keeps its place and size from one start to the next. As every window of this app, it never
 /// takes the keyboard by itself (only a click in it does: KeylessPanel), and the agent's own picture leaves it out; the
 /// agent's pointer goes through it while the agent acts (standAside), until the user's comes back onto it (handBack).
-/// In a terminal's session it opens with the session's first line from the core, not as the agent starts, while the
-/// terminal may still be asking the user something (which model to use): the agent's own lines wait in it till then.
-/// The menu bar and its shortcut (Shortcut.conversation, from any app) show and hide it.
+/// The island is shown by default; the menu bar, its shortcut (Shortcut.conversation, from any app) and the island show
+/// and hide the window.
 ///
 /// What passes between the page and the agent is protocol/'s, through window.kalino (Bridge): the core's messages go
 /// to the page as they are, in order, kept until the page has loaded and for a page that loads again (ShowLog); the
@@ -41,17 +40,19 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private var panels: [Size: KeylessPanel] = [:]
     private var size = Size.panel
     private var log = ShowLog()
-    private var opensWithFirstLine = true            // until the first line comes, or the user shows or hides it
     private var dragging: Any?                       // the pointer's moves followed while the window is dragged
     private let asideLock = NSLock()
     private var aside = false                        // its windows let the agent's pointer through (standAside)
     private var relanguaged = false                  // loading again in another language, from the settings
     private var key: HotKey?                         // Shortcut.conversation from any app; nil if another app holds it
+    let island: Island
 
     private init(folder: URL, page: URL, script: String) {
         self.folder = folder
         self.page = page
         self.script = script
+        island = Island(folder: folder, page: page,
+                        script: Bridge.host(script: script, lang: Lang.code, texts: Lang.shared.texts(in: Lang.code)))
     }
 
     /// The window, when its page is there with the host's file beside it (Bridge.hostFile); nil otherwise, the agent
@@ -74,27 +75,52 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     /// main thread.
     func setUp() {
         key = HotKey(.conversation) { [weak self] in self?.toggle() }
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.userContentController.addUserScript(WKUserScript(
-            source: Bridge.host(script: script, lang: Lang.code, texts: Lang.shared.texts(in: Lang.code)),
-            injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        config.userContentController.add(self, name: Bridge.handler)
-        let web = PageView(frame: .zero, configuration: config)
+        let apps = UserShortcuts.apps()
+        DispatchQueue.global().async { [weak self] in       // keys another app's menu or the system has stay theirs
+            if UserShortcuts.user(of: Shortcut.conversation.clash, apps: apps) != nil {
+                DispatchQueue.main.async { self?.key = nil }
+            }
+        }
+        let web = WebPanel.pageView(script: Bridge.host(script: script, lang: Lang.code,
+                                                        texts: Lang.shared.texts(in: Lang.code)), handler: self)
         web.navigationDelegate = self
         web.autoresizingMask = [.width, .height]
-        WebPanel.setting(web, "drawsBackground", false)        // the page's own light, a little translucent
         self.web = web
         for s in [Size.panel, .window] {
             panels[s] = made(s)
         }
         put()
+        island.passOn = { [weak self] route in
+            switch route {
+            case .host(.unfold, _):
+                self?.show(true)
+            case .host(let kind, let event):
+                self?.app?(kind, event)
+            case .inbox(let event):
+                self?.inbox?.post(event)
+            case .dropped:
+                break
+            }
+        }
         WebPanel.offline { [weak self] rules in
             if let rules {
                 web.configuration.userContentController.add(rules)
             }
             self?.load()
+            self?.island.setUp(rules: rules)
         }
+    }
+
+    /// A web view for the page (the window's or the island's), with window.kalino made by `script`.
+    static func pageView(script: String, handler: WKScriptMessageHandler) -> PageView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
+                                                                forMainFrameOnly: true))
+        config.userContentController.add(handler, name: Bridge.handler)
+        let web = PageView(frame: .zero, configuration: config)
+        setting(web, "drawsBackground", false)
+        return web
     }
 
     /// The page loaded again in the language now (Lang.use): its lines are the host's, given as it loads. What the
@@ -106,10 +132,10 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         let scripts = web.configuration.userContentController
         scripts.removeAllUserScripts()
         relanguaged = true
-        scripts.addUserScript(WKUserScript(
-            source: Bridge.host(script: script, lang: Lang.code, texts: Lang.shared.texts(in: Lang.code)),
-            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let host = Bridge.host(script: script, lang: Lang.code, texts: Lang.shared.texts(in: Lang.code))
+        scripts.addUserScript(WKUserScript(source: host, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         load()
+        island.relanguage(script: host)
     }
 
     /// Its windows, one of them shown at a time.
@@ -147,7 +173,7 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         }
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.main.async { [self] in
-            for w in windows {
+            for w in windows + [island.panel] {
                 w.ignoresMouseEvents = true
             }
             asideLock.withLock { aside = true }
@@ -159,7 +185,7 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     /// The user's pointer is on the window: it takes the user's clicks, drags and scrolls again; on the main thread.
     func handBack() {
         asideLock.withLock { aside = false }
-        for w in windows where w.ignoresMouseEvents {
+        for w in windows + [island.panel] where w.ignoresMouseEvents {
             w.ignoresMouseEvents = false
         }
     }
@@ -171,7 +197,7 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             return false
         }
         let at = NSPoint(x: p.x, y: screen.frame.height - p.y)
-        return windows.contains { $0.isVisible && $0.frame.contains(at) }
+        return (windows + [island.panel]).contains { $0.isVisible && $0.frame.contains(at) }
     }
 
     private var panel: KeylessPanel? {
@@ -180,7 +206,6 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
 
     /// Show it (out of the Dock, minimized) or hide it.
     func show(_ on: Bool) {
-        opensWithFirstLine = false
         guard let panel else {
             return
         }
@@ -205,6 +230,10 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     /// The window moved with the pointer from the press on its head the page saw until the button comes up (drag):
     /// one docked at the side of the screen has no title bar to move it by. On the main thread.
     func drag() {
+        if let d = dragging, NSEvent.pressedMouseButtons & 1 == 0 {
+            NSEvent.removeMonitor(d)                     // a drag whose button came up where this app heard nothing
+            dragging = nil
+        }
         guard let p = panel, dragging == nil, NSEvent.pressedMouseButtons & 1 != 0 else {
             return
         }
@@ -293,8 +322,8 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         take(Bridge.view(.settings))
     }
 
-    /// A line of the agent's own (which keys to press, Kalino.app put in place), in the conversation, where it waits
-    /// for the session's first line to open the window; on the main thread.
+    /// A line of the agent's own (which keys to press, Kalino.app put in place), in the conversation; on the main
+    /// thread.
     func add(_ line: [String: Any]) {
         give(["chat": line])
     }
@@ -321,16 +350,11 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     }
 
     /// A message from the core, or the app's own (Bridge.view), from any thread: it goes to the page as it is, in
-    /// order, once the page has loaded. The first line of the conversation from the core shows the window.
+    /// order, once the page has loaded, and to the island's.
     func take(_ message: [String: Any]) {
         DispatchQueue.main.async { [self] in
-            if opensWithFirstLine, let line = message["chat"] as? [String: Any],
-               !(line["text"] as? String ?? "").isEmpty {
-                opensWithFirstLine = false
-                panel?.orderFrontRegardless()
-                noteThePlace()
-            }
             give(message)
+            island.take(message)
         }
     }
 
@@ -459,7 +483,7 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
 
     /// The rules that keep the page off the network, made in the temporary folder; nil, and said, when they cannot be
     /// (the page loads all the same: it asks for nothing on the network).
-    private static func offline(_ done: @escaping (WKContentRuleList?) -> Void) {
+    static func offline(_ done: @escaping (WKContentRuleList?) -> Void) {
         let store = WKContentRuleListStore(url: FileManager.default.temporaryDirectory
             .appendingPathComponent("kalino-ui", isDirectory: true))
         store?.compileContentRuleList(forIdentifier: "offline", encodedContentRuleList: offlineRules) { rules, error in
@@ -491,17 +515,21 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     /// Only the page's own files load in it; a link the user clicks to a web page or a mail opens in its app.
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(WebPanel.policy(for: navigationAction, folder: folder))
+    }
+
+    /// Only the page's own files load; a clicked web or mail link opens in its app.
+    static func policy(for navigationAction: WKNavigationAction, folder: URL) -> WKNavigationActionPolicy {
         let url = navigationAction.request.url
         if let url, url.isFileURL,
            url.resolvingSymlinksInPath().path.hasPrefix(folder.resolvingSymlinksInPath().path + "/") {
-            decisionHandler(.allow)
-            return
+            return .allow
         }
         if let url, navigationAction.navigationType == .linkActivated,
            ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") {
             NSWorkspace.shared.open(url)
         }
-        decisionHandler(.cancel)
+        return .cancel
     }
 
     /// The page loads (again: a reload, or its process ended): it starts in the panel, and so does the window.
@@ -555,6 +583,8 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         case .host(.layout, let event):
             if let size = Size(rawValue: event["as"] as? String ?? "") {
                 lay(size)
+            } else if event["as"] as? String == "island" {
+                show(false)
             }
         case .host(let kind, let event):
             app?(kind, event)
@@ -567,9 +597,10 @@ final class WebPanel: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
 }
 
 /// The web view the page is in. A click goes to the page at once, the first one on a window without the keyboard too
-/// (the stop button stops at the first click), and the keys that copy, cut, paste, select all and undo work in it,
-/// though the app has no menus of its own to give them.
-private final class PageView: WKWebView {
+/// (the stop button stops at the first click), hover works, and the keys that copy, cut, paste, select all and undo
+/// work in it, though the app has no menus of its own to give them.
+final class PageView: WKWebView {
+    private var moves: NSTrackingArea?
     private static let edits: [String: Selector] = [
         "c": #selector(NSText.copy(_:)), "x": #selector(NSText.cut(_:)), "v": #selector(NSText.paste(_:)),
         "a": #selector(NSText.selectAll(_:)), "z": Selector(("undo:")),
@@ -577,6 +608,21 @@ private final class PageView: WKWebView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    /// Hover works without the keyboard: WebKit tracks the pointer only in the key window.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let moves {
+            removeTrackingArea(moves)
+        }
+        var options: NSTrackingArea.Options = [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect]
+        if let w = window, bounds.contains(convert(w.mouseLocationOutsideOfEventStream, from: nil)) {
+            options.insert(.assumeInside)       // made under the pointer: its leaving is still told
+        }
+        let area = NSTrackingArea(rect: .zero, options: options, owner: self, userInfo: nil)
+        addTrackingArea(area)
+        moves = area
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

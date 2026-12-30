@@ -4,7 +4,7 @@ import type * as P from "./gen/protocol";
 
 export type IconName =
   | "tip" | "ok" | "wait" | "error" | "plain"         // the tones'
-  | "settings" | "mic" | "micoff" | "back" | "large" | "docked" | "minimize" | "hide"   // the head's
+  | "settings" | "mic" | "micoff" | "pin" | "back" | "large" | "docked" | "minimize" | "hide"   // the head's
   | "stop" | "new"                                      // under the box to type in
   | "circle" | "update" | "chevron" | "quit" | "updown" | "folder" | "check";   // in the settings
 

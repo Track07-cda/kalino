@@ -3,6 +3,9 @@
 //! another beside it (keys.json). The files are those of earlier versions, so what they wrote is read here, save the
 //! keys they kept in the system's keychain (base's vault).
 //!
+//! Beside the models, the ways the user is heard (SPEECH): speech recognition on this computer, or a speech API with the
+//! user's key; kept as the models' are, the one in use under HEARING.
+//!
 //! Four kinds of provider: a sign-in (a ChatGPT plan), an API with the user's key (Claude, DeepSeek, Gemini, OpenAI), a
 //! server of the user's own (vLLM, llama.cpp, Ollama or LM Studio, any model it serves), or another API that speaks
 //! OpenAI's Chat Completions, which the user defines in the settings file's "providers" section as Codex's
@@ -19,6 +22,7 @@ use kalino_models::chat::APIS;
 use kalino_models::chatgpt::PLAN_SCOPE;
 use kalino_models::claude::URL as CLAUDE_URL;
 use kalino_models::server::qwen_form;
+use kalino_models::speech;
 use kalino_models::spend::{cap_of, maker, price_table, priced, prices_from, Prices};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -57,6 +61,12 @@ pub struct Field {
 pub const KEY: Field = Field { name: "key", title: "API key", secret: true, optional: false };
 pub const MODEL: Field = Field { name: "model", title: "Model", secret: false, optional: false };
 pub const CAP: Field = Field { name: "cap", title: "Spending cap (USD)", secret: false, optional: false };
+/// Where a server of the user's own is reached: a model's, or a speech server's.
+pub const ADDRESS: Field = Field { name: "url", title: "Address", secret: false, optional: false };
+/// A speech API's app id, where it takes one besides its key (Volcengine's older console; its newer one gives a key
+/// alone), and that key as it names it.
+pub const APP_ID: Field = Field { name: "app_id", title: "App ID", secret: false, optional: true };
+pub const TOKEN: Field = Field { name: "key", title: "Access token", secret: true, optional: false };
 /// A paid API's model's prices, asked for where Kalino has none (priced_by_user); kept in the price file by the model's
 /// name (spend's keep_prices), never in the settings file.
 pub const PRICES: [Field; 2] = [
@@ -80,6 +90,12 @@ pub struct Provider {
 pub const GROUPS: [&str; 4] = ["ChatGPT account", "API", "Self-hosted", OTHER];
 /// The group of the APIs the user defines.
 pub const OTHER: &str = "Other APIs";
+/// The group of the ways the user is heard, apart from the models' GROUPS.
+pub const SPEECH: &str = "Speech recognition";
+/// Speech recognition on this computer, the way that needs no API (its models fetched once).
+pub const LOCAL: &str = "local";
+/// The name in the settings file of the way the user is heard, as "use" names the model's provider.
+pub const HEARING: &str = "hearing";
 
 fn api(title: &str, model: &str, env: &str) -> Provider {
     let mut defaults = Vec::new();
@@ -106,10 +122,36 @@ pub fn providers() -> Vec<(&'static str, Provider)> {
                                defaults: Vec::new(), login: "Sign in with ChatGPT…", env: String::new(),
                                url: String::new(), prices: None }),
         ("server", Provider { title: "Your own server".into(), group: "Self-hosted",
-                              fields: vec![Field { name: "url", title: "Address", secret: false, optional: false },
-                                           Field { name: "key", title: "Key", secret: true, optional: true }, MODEL],
+                              fields: vec![ADDRESS, Field { name: "key", title: "Key", secret: true, optional: true }, MODEL],
                               defaults: Vec::new(), login: "", env: String::new(), url: String::new(), prices: None }),
-    ]
+    ].into_iter().chain(speech_providers()).collect()
+}
+
+/// The ways the user is heard, in their order: on this computer, then each speech API (kalino_models::speech).
+pub fn speech_providers() -> Vec<(&'static str, Provider)> {
+    let way = |title: &str, fields: Vec<Field>, env: &str, url: &str| Provider {
+        title: title.into(), group: SPEECH, fields, defaults: Vec::new(), login: "", env: env.into(), url: url.into(),
+        prices: None };
+    std::iter::once((LOCAL, way("On this computer", Vec::new(), "", "")))
+        .chain(speech::APIS.iter().filter(|a| a.offered).map(|a| {
+            let fields = if a.address { vec![ADDRESS] } else if a.app_id { vec![APP_ID, TOKEN] } else { vec![KEY] };
+            (a.kind, way(a.title, fields, a.env, a.url))
+        }))
+        .collect()
+}
+
+/// Where a way of hearing sends the user's voice, said where it leaves the computer for a company's service ("" for
+/// this computer's and the user's own server).
+pub fn sent_to(kind: &str) -> String {
+    match speech::speech_api(kind).filter(|a| !a.address) {
+        Some(a) => tr("Audio is sent to {name}", &[("name", &tr(a.title, &[]))]),
+        None => String::new(),
+    }
+}
+
+/// Whether a provider is a way the user is heard (SPEECH), not a model's.
+pub fn is_speech(kind: &str) -> bool {
+    speech_providers().iter().any(|(k, _)| *k == kind)
 }
 
 /// The built-in APIs reached with the user's key, by name.
@@ -124,7 +166,7 @@ pub const ELSEWHERE: [(&str, &str); 2] = [("claude", "ANTHROPIC_BASE_URL"), ("op
 /// The settings file's section where the user defines APIs of their own.
 pub const DEFINED: &str = "providers";
 /// Names in the settings file that are no provider's.
-pub const RESERVED: [&str; 2] = ["use", DEFINED];
+pub const RESERVED: [&str; 3] = ["use", HEARING, DEFINED];
 
 /// Where each built-in paid API is.
 pub fn official(kind: &str) -> Option<&'static str> {
@@ -135,7 +177,13 @@ pub fn official(kind: &str) -> Option<&'static str> {
 }
 
 fn is_built_in(name: &str) -> bool {
-    providers().iter().any(|(k, _)| *k == name)
+    taken_names().contains(&name)
+}
+
+/// The names Kalino's own providers have, a speech API not offered yet among them: none of the user's may take one.
+fn taken_names() -> Vec<&'static str> {
+    providers().iter().map(|(k, _)| *k).filter(|k| !is_speech(k))
+        .chain(std::iter::once(LOCAL)).chain(speech::APIS.iter().map(|a| a.kind)).collect()
 }
 
 // ---------------------------------------------------------------------------------------------- the settings file
@@ -178,13 +226,13 @@ pub fn base_url_wrong(url: &str) -> String {
 fn defined_one(name: &str, d: &Value) -> Result<Provider, String> {
     let small = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     if !fullmatch(name, small, |c| small(c) || c == '_' || c == '-') || is_built_in(name) || RESERVED.contains(&name) {
-        let mut taken: Vec<&str> = providers().iter().map(|(k, _)| *k).collect();
+        let mut taken = taken_names();
         let mut reserved = RESERVED.to_vec();
         reserved.sort();
         taken.extend(reserved);
-        return Err(tr("its name takes small letters, digits, - and _, and is none of {taken}", &[("taken", &taken.join(", "))]));
+        return Err(tr("its name may use lowercase letters, digits, - and _, and cannot be {taken}", &[("taken", &taken.join(", "))]));
     }
-    let Some(d) = d.as_object() else { return Err(tr("it takes name, base_url, env_key, model and prices", &[])) };
+    let Some(d) = d.as_object() else { return Err(tr("allowed fields are name, base_url, env_key, model and prices", &[])) };
     let text = |k: &str| d.get(k).map(py::str_of).unwrap_or_default();
     let url = text("base_url").trim().trim_end_matches('/').to_string();
     let why = base_url_wrong(&url);
@@ -223,7 +271,7 @@ pub type Catalog = Vec<(String, Provider)>;
 
 /// What the user hears of an API the settings define and that is left out (defined's), and why.
 pub fn left_out_line(store: &Path, why: &str) -> String {
-    tr("Left out of {file}: {why}", &[("file", &store.display().to_string()), ("why", why)])
+    tr("Skipped in {file}: {why}", &[("file", &store.display().to_string()), ("why", why)])
 }
 
 /// What the user hears where no provider has the name asked for, with the names there are.
@@ -235,7 +283,7 @@ pub fn no_provider_line(name: &str, names: &[String]) -> String {
 pub fn defined(store: &Path) -> Result<(Catalog, Vec<String>), SettingsError> {
     let s = settings(store)?;
     let Some(raw) = s.get(DEFINED).cloned().or(Some(Value::Object(Map::new()))).filter(Value::is_object) else {
-        return Ok((Vec::new(), vec![tr("{section}: it takes one table for each API", &[("section", DEFINED)])]));
+        return Ok((Vec::new(), vec![tr("{section}: one table per API is required", &[("section", DEFINED)])]));
     };
     let (mut out, mut wrong_ones) = (Vec::new(), Vec::new());
     for (name, d) in raw.as_object().unwrap() {
@@ -284,6 +332,14 @@ pub fn keyed(kind: &str, store: &Path) -> Result<bool, SettingsError> {
 /// user's own server that is no Qwen.
 pub fn chat_form(kind: &str, model: &str, store: &Path) -> Result<bool, SettingsError> {
     Ok(keyed(kind, store)? || (kind == "server" && !qwen_form(model)))
+}
+
+/// Planned in the ChatGPT plan's form, a reply's actions in one act call of at most the setting steps (planner's
+/// chatgpt::ChatGPT): the ChatGPT plan, and what is planned in OpenAI's Chat Completions form (chat_form). Claude is
+/// planned in its own form and a Qwen on one's own server in Qwen's, one action a call: the setting steps does nothing
+/// for them.
+pub fn acts_in_one_call(kind: &str, model: &str, store: &Path) -> Result<bool, SettingsError> {
+    Ok(kind == "chatgpt" || chat_form(kind, model, store)?)
 }
 
 /// Its spending is counted and kept under a cap: a built-in paid API, or one the user defined with its prices.
@@ -478,6 +534,11 @@ pub fn use_of(store: &Path) -> Result<String, SettingsError> {
     Ok(settings(store)?.get("use").map(py::str_of).unwrap_or_default())
 }
 
+/// The way the user is heard (picked at the first start, or in the settings); empty until one is.
+pub fn hearing_of(store: &Path) -> Result<String, SettingsError> {
+    Ok(settings(store)?.get(HEARING).map(py::str_of).filter(|k| is_speech(k)).unwrap_or_default())
+}
+
 /// Keep settings for a provider (empty values left out), its secrets in their own file, readable by the user alone
 /// (with any an older version left in the settings file), and make it the one in use if `use_it`; all the settings.
 /// Where a secret is kept is said once it is.
@@ -505,8 +566,16 @@ fn keep_as(kind: &str, values: &Cfg, forget: &[&str], use_it: bool, store: &Path
     // a provider with no definition here (one whose definition is wrong is left out of the catalog): its key is a
     // secret all the same, never written into the settings file
     let mine = secrets_of(kind).unwrap_or_else(|| vec!["key"]);
+    let optional = |k: &str| cat.iter().find(|(n, _)| n == kind).is_some_and(|(_, b)| b.fields.iter().any(|f| f.name == k && f.optional));
     for (k, v) in values {
         if matches!(v, Value::Null) || matches!(v, Value::String(t) if t.is_empty()) {
+            if optional(k) {                    // an optional field left empty: what was kept for it goes
+                for m in [&mut keys, &mut s] {
+                    if let Some(Value::Object(kept)) = m.get_mut(kind) {
+                        kept.shift_remove(k);
+                    }
+                }
+            }
             continue;
         }
         let text = Value::String(py::str_of(v).trim().to_string());
@@ -524,11 +593,11 @@ fn keep_as(kind: &str, values: &Cfg, forget: &[&str], use_it: bool, store: &Path
     if serde_json::to_string(&sorted(&keys)).unwrap_or_default() != before {
         vault::write_secret(&keys_of(store), &Value::Object(keys.clone())).map_err(|e| SettingsError(e.to_string()))?;
         if given {
-            say(&tr("Kept on this computer only, readable by you alone.", &[]));
+            say(&tr("Saved on this computer only, readable only by you.", &[]));
         }
     }
     if use_it {
-        s.insert("use".into(), Value::String(kind.to_string()));
+        s.insert(if is_speech(kind) { HEARING } else { "use" }.into(), Value::String(kind.to_string()));
     }
     write(store, &s)?;
     Ok(joined(&s, &keys))
@@ -580,17 +649,7 @@ pub fn log_out(store: &Path, plan_store: &Path) -> Result<LoggedOut, SettingsErr
     if store.exists() {
         write(store, &s)?;
     }
-    if let Some(folder) = plan_store.parent() {
-        let _ = std::fs::create_dir_all(folder);
-    }
-    // The lock a ChatGPT session holds while it renews its access token: one renewing would write the sign-in back.
-    // Held as that session holds it (locks::held): opened to empty it, it could not be while held on Windows.
-    let name = plan_store.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let left = match locks::held(&plan_store.with_file_name(format!("{name}.lock")), true) {
-        Ok(_held) => [plan_store.to_path_buf(), keys_of(store)].iter().filter_map(|p| vault::forget_secret(p).err())
-            .map(|e| e.to_string()).next().unwrap_or_default(),
-        Err(e) => e.to_string(),
-    };
+    let left = forgotten(plan_store, &[keys_of(store)]);
     let mut env = Vec::new();
     for (kind, b) in &cat {
         if !b.env.is_empty() && !env_key(kind, store)?.is_empty() {
@@ -598,6 +657,51 @@ pub fn log_out(store: &Path, plan_store: &Path) -> Result<LoggedOut, SettingsErr
         }
     }
     Ok(LoggedOut { env, left })
+}
+
+/// The ChatGPT sign-in forgotten, and the secrets in `more` with it, while the lock a ChatGPT session holds as it
+/// renews its access token is held (one renewing would write the sign-in back): held as that session holds it
+/// (locks::held), since opened to empty it, it could not be while held on Windows. Why one is still there; empty when
+/// none is.
+fn forgotten(plan_store: &Path, more: &[PathBuf]) -> String {
+    if let Some(folder) = plan_store.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let name = plan_store.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match locks::held(&plan_store.with_file_name(format!("{name}.lock")), true) {
+        Ok(_held) => std::iter::once(plan_store.to_path_buf()).chain(more.iter().cloned())
+            .filter_map(|p| vault::forget_secret(&p).err()).map(|e| e.to_string()).next().unwrap_or_default(),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The providers whose keys are kept on this machine (keys.json), in the catalog's order: what a log-out takes away.
+pub fn with_keys(store: &Path) -> Result<Vec<String>, SettingsError> {
+    let kept = read_secret(&keys_of(store));
+    Ok(catalog(store)?.into_iter().filter(|(k, b)| kept.get(k).and_then(Value::as_object)
+        .is_some_and(|m| secrets(b).iter().any(|f| m.get(*f).is_some_and(py::truthy)))).map(|(k, _)| k).collect())
+}
+
+/// The keys kept for one provider forgotten (kalino logout deepseek), the rest of its settings and every other
+/// provider's kept; false where none were kept.
+pub fn forget_keys(kind: &str, store: &Path) -> Result<bool, SettingsError> {
+    let Some(b) = provider(kind, store)? else { return Ok(false) };
+    let had = with_keys(store)?.iter().any(|k| k == kind);
+    if had {
+        keep_as(kind, &Cfg::new(), &secrets(&b), false, store, &|_| {})?;
+    }
+    Ok(had)
+}
+
+/// Signed out of the ChatGPT plan alone, in the window or with kalino logout chatgpt: its sign-in forgotten (forgotten), and no model in use where
+/// the plan was; the keys and the rest stay. Why the sign-in is still there, if it is.
+pub fn sign_out(store: &Path, plan_store: &Path) -> Result<String, SettingsError> {
+    let mut s = settings(store)?;
+    if s.get("use").map(py::str_of).as_deref() == Some("chatgpt") {
+        s.shift_remove("use");
+        write(store, &s)?;
+    }
+    Ok(forgotten(plan_store, &[]))
 }
 
 /// Keep a provider just picked or started, as the one in use: the next start (and the menu) begins with it. A key its
@@ -653,6 +757,15 @@ pub fn wrong(field: &str, value: &str) -> String {
     String::new()
 }
 
+/// What is wrong with an address a way of hearing is given, in words (speech::address_wrong); empty for any other field
+/// or provider, and where nothing is.
+pub fn address_wrong(kind: &str, field: &str, value: &str) -> String {
+    match speech::speech_api(kind).filter(|a| a.address && field == ADDRESS.name && !value.is_empty()) {
+        Some(a) => speech::address_wrong(a.title, value).unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
 /// What a provider still needs before it can plan: its fields not filled (or filled with what they cannot take), and a
 /// sign-in for the ChatGPT plan.
 pub fn gaps(kind: &str, cfg: &Cfg, plan_store: &Path, store: &Path) -> Result<Vec<String>, SettingsError> {
@@ -660,11 +773,21 @@ pub fn gaps(kind: &str, cfg: &Cfg, plan_store: &Path, store: &Path) -> Result<Ve
     let mut out: Vec<String> = b.fields.iter().filter(|f| {
         let given = cfg.get(f.name).is_some_and(py::truthy);
         (!f.optional && !given) || !wrong(f.name, &if given { value(cfg, f.name) } else { String::new() }).is_empty()
+            || (given && !address_wrong(kind, f.name, &value(cfg, f.name)).is_empty())
     }).map(|f| f.name.to_string()).collect();
     if kind == "chatgpt" && !signed_in(plan_store) {
         out.insert(0, "login".into());
     }
     Ok(out)
+}
+
+/// The way the user is heard, when one is picked and has all it needs (a speech API's key); None else.
+pub fn hearing_in_use(store: &Path, plan_store: &Path) -> Result<Option<String>, SettingsError> {
+    let kind = hearing_of(store)?;
+    if kind.is_empty() {
+        return Ok(None);
+    }
+    Ok(gaps(&kind, &saved(&kind, store)?, plan_store, store)?.is_empty().then_some(kind))
 }
 
 /// The provider in use (picked in the menu, or the last one started) with its settings, when it has all it needs.

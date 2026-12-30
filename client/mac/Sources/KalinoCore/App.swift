@@ -142,10 +142,11 @@ public enum App {
 
     /// Whether the app installs Kalino from the package it carries (`carries`) before it runs a core: when it finds
     /// none there (`theirs` nil), or one of a version before its own (`mine`). One of its own version or later runs as
-    /// it is, and so does one that says no version (""). Once the core it ran ended refusing how the app starts it
-    /// (`refused`, Child), it installs for one of its own version too (an earlier build of that version, as a
-    /// candidate before the release is) and for one that says none. A later one is never replaced (no going back: a
-    /// later one puts its own app in place, which the app then opens as); refusing, it is not started again (Child).
+    /// it is, and so does one that says no version ("") or one that cannot be read (AppBundle.numbers). Once the core
+    /// it ran ended refusing how the app starts it (`refused`, Child), it installs for one of its own version too (an
+    /// earlier build of that version, as a candidate before the release is) and for one that says none or cannot be
+    /// read. A later one is never replaced (no going back: a later one puts its own app in place, which the app then
+    /// opens as); refusing, it is not started again (Child).
     public static func installs(theirs: String?, mine: String, carries: Bool, refused: Bool) -> Bool {
         guard carries else {
             return false
@@ -153,7 +154,10 @@ public enum App {
         guard let theirs, !theirs.isEmpty else {
             return theirs == nil || refused
         }
-        return AppBundle.later(mine, than: theirs) || (refused && !AppBundle.later(theirs, than: mine))
+        guard let ahead = AppBundle.later(mine, than: theirs), let behind = AppBundle.later(theirs, than: mine) else {
+            return refused
+        }
+        return ahead || (refused && !behind)
     }
 
     /// What the app runs the core with: the session's start, on the agent at `url` with its token in `tokenFile`.

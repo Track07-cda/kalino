@@ -129,6 +129,13 @@ pub trait Desktop: Send + Sync {
     /// Runs one action and, with `rest`, waits for the screen to come to rest.
     fn execute(&self, a: &Action, rest: bool) -> Result<Outcome, Trouble>;
 
+    /// Runs one action of a run of them and waits only until it has shown on the screen (the agent's Rest::shown),
+    /// for a step whose next one is a click the core reads under before it goes; a desktop that cannot waits for the
+    /// screen to come to rest, as execute() does.
+    fn execute_shown(&self, a: &Action) -> Result<Outcome, Trouble> {
+        self.execute(a, true)
+    }
+
     /// Whether it does `name`, one of EXTRAS.
     fn serves(&self, name: &str) -> bool;
 
@@ -141,6 +148,15 @@ pub trait Desktop: Send + Sync {
     /// Once the screen has come to rest after the last look: whether it moved on from what the look showed.
     fn settled(&self) -> Result<bool, Trouble> {
         Ok(true)
+    }
+
+    /// How long the look `obs_id` took, as the desktop's agent says, for the trace: the whole reading and its picture
+    /// ("reading_ms", "picture_ms"), the controls read with it ("controls", "partial" where read in part), and for an
+    /// action's look how long the agent waited after it for the screen to come to rest ("rested", seconds). Nothing
+    /// where it says nothing. A long look (12-28: 23 s after a file dialog on a Mac) is told apart so: the rest, the
+    /// picture, or the controls.
+    fn took(&self, _obs_id: &str) -> Json {
+        Json::new()
     }
 
     /// The controls at a point of the screen, the deepest first, up to their window.

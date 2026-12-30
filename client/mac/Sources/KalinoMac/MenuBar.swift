@@ -6,8 +6,9 @@ import KalinoCore
 /// wider (the mark in the bar's own colour: looking about while the user is heard and hopping as the user speaks
 /// (Mascot), grey with no core connected), and a menu: the window's settings, how things stand and the key to press,
 /// start and stop listening, listen all the time, stop what is under way, show or hide the conversation (its own
-/// shortcut too), change the key, update Kalino, quit. What it shows is the agent's MenuState; the models and the rest
-/// of the settings are the window's (WebPanel), which the menu opens. It starts hearing the user all the time (on a
+/// shortcut too), change the key, update Kalino (to the later version the core names, where it names one), quit. What
+/// it shows is the agent's MenuState; the models and the rest of the settings are the window's (WebPanel), which the
+/// menu opens. It starts hearing the user all the time (on a
 /// small screen the icon may be hidden behind the notch, with no menu to turn listening on from), until the user taps
 /// the trigger key (TriggerKey); then a tap starts hearing the user and a tap stops it, the core stopping it a few
 /// seconds after a finished sentence, and tapped twice quickly the user is heard all the time again. Esc stops what is
@@ -41,7 +42,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     /// The keys that start and stop the listening, as the user's language names them.
     var keyNames: String {
-        keys.map { TriggerKey.name($0) }.joined(separator: Lang.tr(" or "))
+        TriggerKey.names(keys)
     }
 
     var keysChanged: (() -> Void)?               // the keys are others now
@@ -192,7 +193,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     /// The menu as things stand: the window's settings (the models are there); how things stand and what the user's
-    /// hand can do about it (listening, stopping, the window); the trigger key; updating and quitting Kalino.
+    /// hand can do about it (listening all the time, stopping, the window); the trigger key; updating and quitting Kalino.
     private func fill() {
         let s = agent.menuState()
         menu.removeAllItems()
@@ -205,7 +206,6 @@ final class MenuBar: NSObject, NSMenuDelegate {
         if !keysWatched {
             add(Lang.tr("Open Input Monitoring Settings…"), #selector(openInputMonitoring))
         }
-        add(s.listenTitle, #selector(toggleListening))
         add(Lang.tr("Always listen"), #selector(toggleAlways)).state = s.always ? .on : .off
         add(Lang.tr("Stop"), #selector(stopWork))
         if let chat {
@@ -224,8 +224,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         add(Lang.tr("Change shortcut…"), #selector(changeKey))
         add(Lang.tr("Reset shortcut"), #selector(resetKey))
         menu.addItem(.separator())
-        add(Lang.tr("Check for updates"), #selector(updateKalino)).image = NSImage(systemSymbolName: "arrow.down.circle",
-                                                                             accessibilityDescription: nil)
+        add(s.updateTitle, #selector(updateKalino)).image = NSImage(systemSymbolName: "arrow.down.circle",
+                                                                  accessibilityDescription: nil)
         add(Lang.tr("Quit Kalino"), #selector(quit))
     }
 
@@ -235,10 +235,6 @@ final class MenuBar: NSObject, NSMenuDelegate {
         i.target = self
         menu.addItem(i)
         return i
-    }
-
-    @objc private func toggleListening() {
-        listen(!agent.ear.hears)
     }
 
     @objc private func toggleAlways() {
@@ -285,32 +281,68 @@ final class MenuBar: NSObject, NSMenuDelegate {
         chat?.settings()
     }
 
-    @objc private func changeKey() {
+    /// The next key the user presses taken as the shortcut: the menu's Change shortcut…, or the settings' Change in
+    /// the window.
+    @objc func changeKey() {
         overlay.hint(Lang.tr("Press a new shortcut"))
-        trigger.capture { [weak self] code in
-            self?.captured(code)
+        trigger.capture { [weak self] codes in
+            self?.captured(codes)
         }
     }
 
-    private func captured(_ code: Int) {
-        if code == Int(Keys.named["escape"] ?? 0) {
+    private func captured(_ codes: [Int]) {
+        checks += 1                                         // a check still going for keys picked before counts no more
+        if codes == [Int(Keys.named["escape"] ?? 0)] {
             overlay.hint("")
             return
         }
-        if TriggerKey.typing(code) {
-            overlay.hint(Lang.tr("{key} can't be a shortcut", ["key": TriggerKey.name(code)]))
+        if codes.count == 1 ? TriggerKey.typing(codes[0]) : TriggerKey.Chord.of(codes)?.types == true {
+            overlay.hint(Lang.tr("{key} can't be a shortcut", ["key": TriggerKey.names(codes)]))
             return
         }
-        setKeys([code])
+        setKeys(codes)
     }
 
     @objc private func resetKey() {
         setKeys([TriggerKey.rightCommand])
     }
 
+    /// Shortcuts picked so far, the latest one's number: a check that ends after another was picked counts for nothing.
+    private var checks = 0
+
+    /// Keys picked as the shortcut: a combination someone else presses already (another app's menu, the system's) is
+    /// left to them, and the user told whose it is.
     private func setKeys(_ codes: [Int]) {
-        keys = codes
+        checks += 1
+        guard let chord = TriggerKey.Chord.of(codes) else {
+            take(codes)
+            return
+        }
+        let (mine, apps) = (checks, UserShortcuts.apps())
+        DispatchQueue.global().async { [weak self] in
+            let user = UserShortcuts.user(of: Clash(chord), apps: apps)
+            DispatchQueue.main.async {
+                guard let self, self.checks == mine else {
+                    return                                  // keys picked again meanwhile: the later ones count
+                }
+                if let user {
+                    self.overlay.hint(UserShortcuts.said(TriggerKey.names(codes), user))
+                } else {
+                    self.take(codes)
+                }
+            }
+        }
+    }
+
+    private func take(_ codes: [Int]) {
+        let before = trigger.codes
         trigger.codes = codes
+        guard trigger.works else {
+            trigger.codes = before
+            overlay.hint(Lang.tr("{keys} is used by another app", ["keys": TriggerKey.names(codes)]))
+            return
+        }
+        keys = codes
         agent.inbox.post(Setting.configure(Setting.listenKey, codes))       // kept by the core, which says it back
         overlay.hint(Lang.tr("Shortcut: {keys}", ["keys": keyNames]))
         keysChanged?()

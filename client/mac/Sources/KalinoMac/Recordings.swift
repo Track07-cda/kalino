@@ -42,7 +42,7 @@ enum Recordings {
     }
 
     /// From now on the agent stops its recordings as it ends: as the app quits, and on SIGTERM or SIGINT, which quit
-    /// it as its menu does (the app's core stopped too); on the main thread, once.
+    /// it as its menu does (the app's core stopped too, in up to 5 s: Child.stop); on the main thread, once.
     static func stopOnEveryEnd() {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                queue: nil) { _ in
@@ -52,10 +52,24 @@ enum Recordings {
             signal(number, SIG_IGN)                      // handled below, on the main queue, not by default
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
             source.setEventHandler {
-                NSApp.terminate(nil)                     // the recordings stopped as it terminates (above)
+                Ending.now(within: 8)                    // the recordings stopped as it terminates (above)
             }
             source.resume()
             signals.append(source)
+        }
+    }
+}
+
+/// The agent ending as the app quits, from any thread: through NSApp.terminate on the main queue, so all that runs as
+/// the app terminates runs (the recordings stopped, the pages' controls handed back as they were found:
+/// Windows.webControlsEnd); and ended all the same `within` seconds later, should the main thread not get to it.
+public enum Ending {
+    public static func now(within: Double) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + within) {
+            exit(0)
+        }
+        DispatchQueue.main.async {
+            NSApp?.terminate(nil)
         }
     }
 }

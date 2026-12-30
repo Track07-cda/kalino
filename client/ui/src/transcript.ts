@@ -1,9 +1,9 @@
-// The user's words as the conversation shows them, the same on every platform (the Mac's and Windows' panels follow
-// the same rules and the same cases): one stretch of talk in one line, rewritten as more words come, however many
-// pieces the recognizer cut it into (each piece comes with a key of its own, its words so far again with each word
-// more it hears). Anything else in the conversation (the assistant's reply, how things stand) ends the stretch: the
-// user's words after it go in a new line, and the words of a piece that the lines above already show stay there, the
-// new line taking only the rest.
+// The user's words as the conversation shows them, the same on every platform, whose window is this page (what the
+// agents keep for a page is tested against the same cases): one stretch of talk in one line, rewritten as more words
+// come, however many pieces the recognizer cut it into (each piece comes with a key of its own, its words so far again
+// with each word more it hears). Anything else in the conversation (the assistant's reply, how things stand) ends the
+// stretch: the user's words after it go in a new line, and the words of a piece that the lines above already show stay
+// there, the new line taking only the rest.
 
 /** What comes off the start of the rest of a piece: spaces and the punctuation it was cut at. */
 const EDGE = /^[\s\p{P}]+/u;

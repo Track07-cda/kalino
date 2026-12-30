@@ -21,12 +21,13 @@ use kalino_base::protocol::Json;
 use kalino_models::api;
 use kalino_planner::brief::bytes_repr;
 use kalino_voice::gateway::{self, Ears};
+use kalino_voice::words;
 use kalino_wire::socket::Polled;
 use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
 use crate::clock::{Clock, Real};
-use crate::live::{stream_ended, Listen, Timing, Utterance, Utterances};
+use crate::live::{stream_ended, Listen, Pieces, Timing, Utterance, Utterances};
 
 pub const CHUNK: f64 = 0.1;          // seconds of audio in a piece of a microphone, or of a recording played
 pub const RATE: usize = 16000;       // its samples a second, 16-bit
@@ -48,7 +49,7 @@ const POLL: Duration = Duration::from_millis(5);     // how long a look at the g
 /// came, which is the first it gives: one that ends or fails before (no microphone to record from, a recorder that
 /// ends at once, one the system does not let it use) is an error here, before the user is told they may speak. Errors
 /// are written as Python raises them: their kind, their words.
-pub fn agent_mic(agent: &str, token: &str, played: bool) -> Result<Box<dyn Iterator<Item = Result<Vec<u8>, String>> + Send>, String> {
+pub fn agent_mic(agent: &str, token: &str, played: bool) -> Result<Pieces, String> {
     let base = agent.trim_end_matches('/');
     let url = format!("{base}/mic{}", if played { "?played=1" } else { "" });
     let headers: Vec<api::Header> = if token.is_empty() { vec![] } else { vec![("Authorization".into(), format!("Bearer {token}"))] };
@@ -93,13 +94,19 @@ pub fn agent_mic(agent: &str, token: &str, played: bool) -> Result<Box<dyn Itera
 
 // ------------------------------------------------------------------------------------------------ recordings
 
-/// The message that opens a session with a gateway (Python's _start): the context the recognizer reads, and the
-/// words it is told to listen for, where there are any.
+/// The language the recognizer is told the user speaks: Chinese where Kalino speaks Chinese; none otherwise, the
+/// recognizer telling it itself.
+pub fn spoken() -> &'static str {
+    if kalino_base::lang::current() == "zh" { "Chinese" } else { "" }
+}
+
+/// The message that opens a session with a gateway (Python's _start): the context the recognizer reads, the language
+/// spoken, and the words it is told to listen for, where there are any.
 pub fn start_message(context: &str, words: &[String]) -> Json {
     let mut m = Json::new();
     m.insert("type".into(), json!("start"));
     m.insert("context".into(), json!(context));
-    m.insert("language".into(), json!("Chinese"));
+    m.insert("language".into(), json!(spoken()));
     if !words.is_empty() {
         m.insert("hotwords".into(), json!(words));
     }
@@ -182,7 +189,7 @@ impl Clip {
 /// Recordings played one after another at the pace they were recorded, `gap` seconds of silence before each and
 /// `tail` after the last, CHUNK at a time (Python's ClipMic, a stand-in microphone). One that cannot be read is the
 /// first item.
-pub fn clip_mic(paths: &[PathBuf], gap: f64, tail: f64) -> Box<dyn Iterator<Item = Result<Vec<u8>, String>> + Send> {
+pub fn clip_mic(paths: &[PathBuf], gap: f64, tail: f64) -> Pieces {
     let mut audio = Vec::new();
     for path in paths {
         match wav(path) {
@@ -449,7 +456,7 @@ impl Turn {
 /// until it ends or `over()` says the run is: a Listen for the runtime. The gateway is started here for the session,
 /// and stopped with it; `start` opens the session (start_message). The microphone's failing is an error, which the
 /// runtime tells the user of; the gateway's going is not (hear_at).
-pub fn hear(mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + Send>, ears: Arc<Ears>, start: Json, channels: usize,
+pub fn hear(mic: Pieces, ears: Arc<Ears>, start: Json, channels: usize,
             over: impl Fn() -> bool + Send + Sync + 'static) -> Listen {
     Box::new(move |begin: Utterances| {
         let served = gateway::start(0, ears).map_err(|e| format!("{}: the ears did not start: {e}", Exception::OsError))?;
@@ -461,17 +468,21 @@ pub fn hear(mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + Send>, ears:
 
 /// Listen to `mic` with the gateway at `url`, which hears its turns (kalino-hear's), as hear does. When the gateway
 /// goes, the turn under way is lost (or one is told as lost, so that the user learns of it), and it is tried again
-/// BACK_AFTER seconds later until it is back: what is said meanwhile is not heard (Python's qvoice._microphone).
-pub fn hear_at(url: String, mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + Send>, start: Json, channels: usize,
+/// BACK_AFTER seconds later until it is back: what is said meanwhile is not heard (Python's qvoice._microphone). But a
+/// connection that goes with no turn under way lost nothing: it is opened again at once, the audio meanwhile kept for
+/// the new one, and nobody is told (Python's tells it as a turn lost). Told are a turn lost with it, a gateway that
+/// does not open again, and a connection that goes again within BACK_AFTER of being opened so.
+pub fn hear_at(url: String, mic: Pieces, start: Json, channels: usize,
                over: impl Fn() -> bool + Send + Sync + 'static) -> Listen {
     Box::new(move |begin: Utterances| listen_at(&url, mic, start, channels, Arc::new(over), begin))
 }
 
-fn listen_at(url: &str, mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + Send>, start: Json, channels: usize,
+fn listen_at(url: &str, mic: Pieces, start: Json, channels: usize,
              over: Arc<dyn Fn() -> bool + Send + Sync>, begin: Utterances) -> Result<(), String> {
     let mut first = start;
     first.insert("type".into(), json!("start"));
     first.insert("turns".into(), json!(true));
+    let hot = words::hotwords(&words::start_context(&Value::Object(first.clone())));
     if channels > 1 {
         first.insert("channels".into(), json!(channels));
     }
@@ -501,13 +512,16 @@ fn listen_at(url: &str, mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + 
         });
     }
     let (mut ended, mut told) = (false, false);    // the microphone has ended; the gateway's going has been told
+    let mut again: Option<Instant> = None;         // when a connection that went with nothing under way was opened again
     while !ended {
         let mut turn: Option<Turn> = None;
+        let mut up = false;                        // the gateway took this connection and said it was ready
         let went = (|| -> Result<(), String> {
             let (mut ws, ready) = opened(url, &first)?;
             if ready["turns"] != true {
                 return Err(format!("{}: the gateway does not hear turns", Exception::RuntimeError));
             }
+            up = true;
             let mut finished: Option<Instant> = None;          // when "finish" went out: the gateway then closes
             loop {
                 while finished.is_none() {
@@ -539,12 +553,15 @@ fn listen_at(url: &str, mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + 
                     }
                     ("error", None) => return Err(format!("{}: {}", Exception::RuntimeError, m["message"].as_str().unwrap_or(""))),
                     (_, None) => {}
-                    (kind @ ("partial" | "lull"), Some(t)) => t.so_far(text, kind == "lull"),
+                    (kind @ ("partial" | "lull"), Some(t)) if words::hotword_repeats(text, &hot) == 0 => {
+                        t.so_far(text, kind == "lull");
+                    }
                     ("over", Some(t)) => t.over(m["speech_end"].as_f64().unwrap_or(0.0), m["endpointed"].as_bool().unwrap_or(false),
                                                 m["windows"].clone()),
                     ("final", Some(_)) => {
                         if let Some(t) = turn.take() {
-                            t.last(text, ended);
+                            let heard = t.timing.map_or_else(|| t.since(), |(end, _, _)| end);
+                            t.last(if words::noise(text, &hot, heard) { "" } else { text }, ended);
                         }
                     }
                     ("error", Some(_)) => {
@@ -559,6 +576,10 @@ fn listen_at(url: &str, mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + 
         if let Err(ex) = went {
             if over() {                              // the listening is over: the gateway may go
                 break;
+            }
+            if up && turn.is_none() && again.is_none_or(|t| t.elapsed().as_secs_f64() > BACK_AFTER) {
+                again = Some(Instant::now());        // nothing was lost: opened again at once, nobody told
+                continue;
             }
             if turn.is_none() && !told {
                 turn = Some(Turn::new(begin, 0.0));

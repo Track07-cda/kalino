@@ -20,7 +20,7 @@ public enum AppBundle {
     public static let record = "installed.txt"
     /// What the Mac says the microphone is for as it asks, in English; in another language from the languages file
     /// (InfoPlist.strings).
-    public static let hearing = "Kalino hears what you say to it, while you let it listen"
+    public static let hearing = "Kalino uses the microphone to hear your requests while listening is on"
     /// Where an app the user drags from the disk image goes, and where it is looked for first.
     public static let applications = "/Applications"
 
@@ -46,11 +46,22 @@ public enum AppBundle {
         }
     }
 
+    /// A version's numbers, part by part (0.10.0: 0, 10, 0), as kalino update reads a version
+    /// (crates/kalino/src/update.rs, numbers): each part a number. Nil for one that cannot be read: a part that is no
+    /// number (0.3.0-rc1, 1..2, an empty one), or a number too large.
+    public static func numbers(_ version: String) -> [UInt64]? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false).map { part in
+            part.allSatisfy { $0.isASCII && $0.isNumber } ? UInt64(part) : nil
+        }
+        return parts.contains(nil) ? nil : parts.compactMap { $0 }
+    }
+
     /// Whether version `a` comes after `b`: part by part as numbers (0.10.0 after 0.9.0), a missing part 0; as
-    /// kalino update compares them.
-    public static func later(_ a: String, than b: String) -> Bool {
-        let parts = { (v: String) in v.split(separator: ".").map { Int($0.trimmingCharacters(in: .whitespaces)) ?? 0 } }
-        let (x, y) = (parts(a), parts(b))
+    /// kalino update compares them. Nil where one of the two cannot be read (numbers): it is never taken for a number.
+    public static func later(_ a: String, than b: String) -> Bool? {
+        guard let x = numbers(a), let y = numbers(b) else {
+            return nil
+        }
         for k in 0..<max(x.count, y.count) {
             let (p, q) = (k < x.count ? x[k] : 0, k < y.count ? y[k] : 0)
             if p != q {
@@ -112,12 +123,12 @@ public enum AppBundle {
     }
 
     /// Whether the app there (`there`: its Info.plist; nil, none) gives way to one of version `version`: none there,
-    /// or an earlier one.
+    /// one whose version cannot be read (as one with none), or an earlier one.
     public static func replaces(_ there: [String: Any]?, version: String) -> Bool {
-        guard let was = there?["CFBundleShortVersionString"] as? String else {
+        guard let was = there?["CFBundleShortVersionString"] as? String, numbers(was) != nil else {
             return true
         }
-        return later(version, than: was)
+        return later(version, than: was) == true
     }
 
     /// Where the app goes, so that there is only ever one: where it lives already (`placed`, as recorded), else where

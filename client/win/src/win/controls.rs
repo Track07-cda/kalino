@@ -1,7 +1,7 @@
 //! The controls of the window at a point, through UI Automation. It is asked on a thread of its own, each call with a
 //! limit: an app that has stopped answering holds up no click, which then goes by the model's words alone.
 
-use super::screen::{logical, scale};
+use super::screen::virtual_screen;
 use crate::controls::{in_whole, most, near, near_json, path, path_json, role, Area, Control, Reading, Tree, LONGEST,
                       MOST};
 use crate::wire::monotonic;
@@ -89,7 +89,6 @@ impl Uia {
 struct Window<'a> {
     uia: &'a Uia,
     tops: Vec<HWND>,
-    scale: f64,
 }
 
 fn window_at(x: i32, y: i32) -> HWND {
@@ -102,7 +101,7 @@ impl Tree for Window<'_> {
     fn read(&self, node: &IUIAutomationElement) -> Control {
         unsafe {
             let r = node.CachedBoundingRectangle().unwrap_or_default();
-            let l = |v: i32| v as f64 / self.scale;
+            let l = |v: i32| v as f64;
             let area = Area { x: l(r.left), y: l(r.top), w: l(r.right - r.left), h: l(r.bottom - r.top) };
             let yes = |b: windows::core::Result<windows::core::BOOL>| b.map_or(false, |b| b.as_bool());
             Control { role: node.CachedControlType().map_or(role::PANEL, named),
@@ -131,12 +130,12 @@ impl Tree for Window<'_> {
     }
 
     fn clear(&self, area: &Area) -> bool {
-        let to = |v: f64| (v * self.scale).round() as i32;
+        let to = |v: f64| v.round() as i32;
         self.tops.contains(&window_at(to(area.x + area.w / 2.0), to(area.y + area.h / 2.0)))
     }
 }
 
-/// A point in logical units and, for what is near it (GET /near), how far that reaches, for how long it may be read
+/// A point in pixels and, for what is near it (GET /near), how far that reaches, for how long it may be read
 /// (controls::budget_of; without a budget as 0.2.0 read it, controls::MOST in READ) and, for a reach that covers the
 /// screen, the windows read whole (their handles: the focused window, then its app's open menus and popups).
 type Asked = (i32, i32, Option<(i32, Option<Duration>, Option<Vec<isize>>)>);
@@ -145,15 +144,15 @@ type Asked = (i32, i32, Option<(i32, Option<Duration>, Option<Vec<isize>>)>);
 /// budget, over controls::most of them at most, and what was read by then is given (PARTIAL where some were left);
 /// without a budget only all of it, as in 0.2.0.
 fn answer(uia: &Uia, (x, y, reach): Asked) -> Value {
-    let (t0, s) = (monotonic(), scale());
+    let t0 = monotonic();
     let budget = reach.as_ref().and_then(|(_, budget, _)| *budget);
     let until = Instant::now() + budget.unwrap_or(READ);
-    let (px, py) = ((x as f64 * s).round() as i32, (y as f64 * s).round() as i32);
+    let (px, py) = (x, y);
     let ms = || (monotonic() - t0) * 1000.0;
     let pointed = || unsafe { uia.it.ElementFromPointBuildCache(POINT { x: px, y: py }, &uia.wanted) }.ok();
-    let (w, h) = logical();
+    let (vx, vy, w, h) = virtual_screen();
     let how = |reach: i32| Reading { reach: reach as f64, until, most: budget.map_or(MOST, most),
-                                     screen: Area { x: 0.0, y: 0.0, w, h } };
+                                     screen: Area { x: vx.into(), y: vy.into(), w: w.into(), h: h.into() } };
     let said = |(found, all): (Vec<Control>, bool)| match (all, budget) {
         (false, None) => near_json(&[], ms(), false),
         _ => near_json(&found, ms(), !all),
@@ -163,15 +162,15 @@ fn answer(uia: &Uia, (x, y, reach): Asked) -> Value {
             let tops: Vec<HWND> = whole.into_iter().map(|h| HWND(h as *mut core::ffi::c_void)).collect();
             let read: Vec<IUIAutomationElement> = tops.iter()
                 .filter_map(|&top| unsafe { uia.it.ElementFromHandleBuildCache(top, &uia.wanted) }.ok()).collect();
-            let tree = Window { uia, tops, scale: s };
+            let tree = Window { uia, tops };
             said(in_whole(&tree, read, &how(reach)))
         }
         Some((reach, _, None)) => {
-            let tree = Window { uia, tops: vec![window_at(px, py)], scale: s };
+            let tree = Window { uia, tops: vec![window_at(px, py)] };
             said(pointed().map_or((Vec::new(), true), |at| near(&tree, at, (x as f64, y as f64), &how(reach))))
         }
         None => {
-            let tree = Window { uia, tops: vec![window_at(px, py)], scale: s };
+            let tree = Window { uia, tops: vec![window_at(px, py)] };
             let found = pointed().map_or(Vec::new(), |at| path(&tree, at, (x as f64, y as f64), until));
             path_json(&found, ms())
         }
@@ -230,13 +229,12 @@ impl Controls {
         if window.0 as isize == self.met.load(Ordering::Relaxed) || unsafe { GetWindowRect(window, &mut r) }.is_err() {
             return;
         }
-        let (w, h, s) = (r.right - r.left, r.bottom - r.top, scale());
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
         let on = |&(x, y): &(i32, i32)| window_at(r.left + w * x / 4, r.top + h * y / 4) == window;    // not under another
         let Some((x, y)) = [(2, 2), (1, 2), (1, 3), (2, 3), (3, 3), (2, 1)].into_iter().find(on) else { return };
         if !self.busy.swap(true, Ordering::Acquire) {
             self.met.store(window.0 as isize, Ordering::Relaxed);
-            let l = |v: i32| (v as f64 / s) as i32;
-            let _ = self.asks.lock().unwrap().send(((l(r.left + w * x / 4), l(r.top + h * y / 4), None), sync_channel(1).0));
+            let _ = self.asks.lock().unwrap().send(((r.left + w * x / 4, r.top + h * y / 4, None), sync_channel(1).0));
         }
     }
 

@@ -1,15 +1,11 @@
-<!-- The settings: on top how things stand (the model in use, the ChatGPT account, the last word on what happened, each
-     in its tone), and the way back into the first start's guide while something there is still to do; picking a model,
-     which the core uses from the next request on (the language first, with Kalino's other general settings), with how deep it thinks and its fast mode where it has one; hearing
-     the user all the time and the shortcut that starts and stops listening; where the records are kept, a folder the
-     system's chooser changes (Kalino's own settings drawn as the core sends them, each set with configure); updating Kalino; the details of the core the app started (the last lines it printed,
-     while it is not running); quitting Kalino; and the ways to connect a model, kind by kind, each provider with its
-     fields. Soft grey cards with small grey titles; in the large window the ways to connect sit beside the rest. -->
+<!-- The settings: how things stand, the general ones, the model, the voice, storage, updating and quitting; beside them
+     the ways to connect a model and to recognize speech. -->
 <script lang="ts">
   import type * as P from "./gen/protocol";
   import { send, tr } from "./host";
   import { TONES } from "./look";
-  import { atDefault, card, choose, configure, folderName, label, pick, shelves, shown, update } from "./settings";
+  import { atDefault, card, changeKeys, choose, configure, folderName, label, listed, pick, shelves, shown, update }
+    from "./settings";
   import Icon from "./Icon.svelte";
   import Popup from "./Popup.svelte";
   import Provider from "./Provider.svelte";
@@ -23,12 +19,20 @@
     onguide: () => void;
   } = $props();
   let open = $state("");                       // the provider whose fields are shown
+  let askedAt = $state<string | null>(null);   // the shortcut when the app was asked for a new one, till a key comes
+  const asking = $derived(askedAt === keys);
+
+  function changeShortcut(): void {
+    askedAt = keys;
+    send(changeKeys());
+  }
 
   const said = $derived(card(status));
+  const speech = $derived(status?.speech);
 
   /** The settings the core sends for one part of the page: the general ones, with the model in use, the voice, the
    *  records. */
-  const grouped = (group: P.Item["group"]) => config.filter((i) => i.group === group);
+  const grouped = (group: P.Item["group"]) => config.filter((i) => i.group === group && listed(i, keys));
 
   const updating = $derived(update(status));
 </script>
@@ -58,6 +62,12 @@
             <button class="push" onclick={() => send(configure(item, null))}>{tr("Default")}</button>
           {/if}
           <button class="push" onclick={() => send(choose(item))}>{tr("Change")}</button>
+        {:else if item.kind === "keys"}
+          <span class="value">{asking ? tr("Press a new shortcut") : shown(item, keys)}</span>
+          {#if !atDefault(item)}
+            <button class="push" onclick={() => send(configure(item, null))}>{tr("Default")}</button>
+          {/if}
+          <button class="push" onclick={changeShortcut}>{tr("Change")}</button>
         {:else}
           <span class="value">{shown(item, keys)}</span>
         {/if}
@@ -68,6 +78,8 @@
     {/if}
   </div>
 {/snippet}
+
+<svelte:window onkeyup={() => (askedAt = null)} onblur={() => (askedAt = null)}/>
 
 <div class="settings">
   <div class="side">
@@ -123,18 +135,26 @@
         {/if}
       </section>
     {/if}
-    {#each [["voice", tr("Voice")], ["records", tr("Storage")]] as [group, title] (group)}
-      {#if grouped(group as P.Item["group"]).length}
-        <section>
-          <h2>{title}</h2>
-          <div class="list general">
-            {#each grouped(group as P.Item["group"]) as item (item.name)}
-              {@render setting(item)}
-            {/each}
-          </div>
-        </section>
-      {/if}
-    {/each}
+    {#if grouped("voice").length}
+      <section>
+        <h2>{tr("Voice")}</h2>
+        <div class="list general">
+          {#each grouped("voice") as item (item.name)}
+            {@render setting(item)}
+          {/each}
+        </div>
+      </section>
+    {/if}
+    {#if grouped("records").length}
+      <section>
+        <h2>{tr("Storage")}</h2>
+        <div class="list general">
+          {#each grouped("records") as item (item.name)}
+            {@render setting(item)}
+          {/each}
+        </div>
+      </section>
+    {/if}
     {#if core && !core.running}
       <section>
         <h2>{tr("Details")}</h2>
@@ -177,6 +197,15 @@
           {/each}
         </div>
       {/each}
+      {#if speech}
+        <h2 class="later">{tr("Speech recognition")}</h2>
+        <div class="list">
+          {#each speech.providers as p (p.id)}
+            <Provider provider={p} inUse={p.id === speech.use} open={open === p.id}
+                      ontoggle={() => (open = open === p.id ? "" : p.id)}/>
+          {/each}
+        </div>
+      {/if}
     </section>
   {/if}
 </div>
@@ -212,6 +241,9 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--ink);
+  }
+  h2.later {
+    margin-top: 18px;
   }
   .card {
     display: flex;

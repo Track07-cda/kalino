@@ -5,13 +5,13 @@ import Foundation
 import KalinoCore
 import ScreenCaptureKit
 
-/// The main display as a stream of frames (ScreenCaptureKit), at one pixel a point, without the pointer. A frame
+/// The display in use as a stream of frames (ScreenCaptureKit), at one pixel a point, without the pointer. A frame
 /// comes only when something on the screen was redrawn, so each one is a redraw, the Mac's counterpart of X's
 /// DAMAGE: the agent waits on them for free and copies a frame out only when it looks. The agent's own windows
-/// (the overlay) are left out of the picture; its icon in the menu bar is drawn into it all the same, so each frame
-/// covers it (Redraws.own). The stream follows the main display: when another one is made main,
-/// one is plugged in or out, or its size changes, it captures the main one afresh, so the picture is always of the
-/// display whose points the actions are in.
+/// (the overlay) are left out of the picture; its icon in the main display's menu bar is drawn into it all the same,
+/// so each frame of the main display covers it (Redraws.own). The stream follows the display asked for: when another
+/// one is asked for, or it changes size, it captures that one afresh, so the picture is always of the display whose
+/// points the actions are on.
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     let redraws = Redraws()
     private let queue = DispatchQueue(label: "kalino.capture", qos: .userInteractive)
@@ -20,20 +20,20 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var latest: CVPixelBuffer?
     private var problem: String?
-    private var shown: Display?                          // the display the stream captures
+    private var shown: Captured?                         // the display the stream captures
     private var starting = false                         // a stream is being started
+    private var wanted = CGMainDisplayID()               // the display asked for last
 
     /// A display as the stream captures it: its id and its size in points.
-    struct Display: Equatable {
+    struct Captured: Equatable {
         let id: CGDirectDisplayID
         let width: Int
         let height: Int
 
-        /// The main display as it is now, the one global coordinates start at.
-        static var main: Display {
-            let id = CGMainDisplayID()
+        /// A display as it is now.
+        static func of(_ id: CGDirectDisplayID) -> Captured {
             let b = CGDisplayBounds(id)
-            return Display(id: id, width: Int(b.width), height: Int(b.height))
+            return Captured(id: id, width: Int(b.width), height: Int(b.height))
         }
     }
 
@@ -49,12 +49,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         return problem
     }
 
-    /// Start capturing the main display, or start again when the stream is on another display, or on this one at
-    /// another size, or has stopped; nothing when it already captures the main display as it is. Any thread.
-    func follow() {
-        let main = Display.main
+    /// Start capturing the display `id` (the one asked for last when nil), or start again when the stream is on
+    /// another display, or on this one at another size, or has stopped; nothing when it already captures that display
+    /// as it is. Any thread.
+    func follow(_ id: CGDirectDisplayID? = nil) {
         let old: SCStream?? = lock.withLock {
-            guard !starting, stream == nil || shown != main else {
+            if let id {
+                wanted = id
+            }
+            guard !starting, stream == nil || shown != Captured.of(wanted) else {
                 return .none
             }
             starting = true
@@ -81,9 +84,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private func start() async {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let main = Display.main
-            guard let display = content.displays.first(where: { $0.displayID == main.id }) else {
-                throw AgentError.unable("the main display is not among those ScreenCaptureKit offers")
+            let id = lock.withLock { wanted }
+            guard let display = content.displays.first(where: { $0.displayID == id }) else {
+                throw AgentError.unable("display \(id) is not among those ScreenCaptureKit offers")
             }
             let own = content.applications.filter { $0.processID == getpid() }
             let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
@@ -101,7 +104,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             Recordings.add(s)                            // stopped before the agent ends
             lock.withLock {
                 stream = s
-                shown = Display(id: display.displayID, width: display.width, height: display.height)
+                shown = Captured(id: display.displayID, width: display.width, height: display.height)
                 problem = nil
             }
         } catch {
@@ -151,22 +154,28 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// The latest frame of the main display, copied out of the stream's buffer. When the stream is on another
-    /// display (the main one changed and the notice has not come yet), it starts on the main one and the frame
-    /// waits for its first picture, at most `Capture.restart` seconds.
-    func grab() throws -> Frame {
-        follow()
+    /// The latest frame of the display `id`, copied out of the stream's buffer. When the stream is on another
+    /// display, it starts on this one and the frame waits for its first picture, at most `Capture.restart` seconds.
+    func grab(_ id: CGDirectDisplayID) throws -> Frame {
+        follow(id)
         var buffer: CVPixelBuffer?
         var why: String?
+        var again = true                                 // a start for another display was under way: this one's next
         let until = Date().addingTimeInterval(Capture.restart)
         while true {
-            let main = Display.main
-            let busy: Bool = lock.withLock {
-                buffer = shown == main ? latest : nil
+            let asked = Captured.of(id)
+            let (busy, there): (Bool, Bool) = lock.withLock {
+                buffer = shown == asked ? latest : nil
                 why = problem
-                return starting
+                return (starting, shown == asked)
             }
-            if buffer != nil || (!busy && why != nil) || Date() >= until {
+            if buffer != nil || Date() >= until {
+                break
+            }
+            if !busy && !there && again {
+                again = false
+                follow(id)
+            } else if !busy && why != nil {
                 break
             }
             Thread.sleep(forTimeInterval: 0.02)
@@ -183,7 +192,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let row = CVPixelBufferGetBytesPerRow(buffer)
         var frame = Frame(width: width, height: height, bytesPerRow: row,
                           pixels: [UInt8](UnsafeRawBufferPointer(start: base, count: row * height)))
-        if let own = redraws.own {
+        if let own = redraws.own, id == CGMainDisplayID() {        // the icon is in the main display's menu bar
             frame.cover(own)
         }
         return frame

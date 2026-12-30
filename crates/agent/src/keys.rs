@@ -118,6 +118,36 @@ pub fn us(ch: char) -> Option<u16> {
     })
 }
 
+/// A key's code as a web page names it (KeyboardEvent.code: "KeyM", "ControlRight", "ArrowUp"), as Windows codes it.
+pub fn vk_of_code(code: &str) -> Option<u16> {
+    let sign = [("Semicolon", ';'), ("Equal", '='), ("Comma", ','), ("Minus", '-'), ("Period", '.'), ("Slash", '/'),
+                ("Backquote", '`'), ("BracketLeft", '['), ("Backslash", '\\'), ("BracketRight", ']'), ("Quote", '\'')];
+    let sides = [("ShiftLeft", 0xA0), ("ShiftRight", 0xA1), ("ControlLeft", 0xA2), ("ControlRight", 0xA3),
+                 ("AltLeft", 0xA4), ("AltRight", 0xA5), ("MetaLeft", 0x5B), ("MetaRight", 0x5C)];
+    if let Some(&(_, vk)) = sides.iter().find(|(c, _)| *c == code) {
+        return Some(vk);
+    }
+    if let Some(&(_, ch)) = sign.iter().find(|(c, _)| *c == code) {
+        return us(ch);
+    }
+    if let Some(rest) = code.strip_prefix("Key").or_else(|| code.strip_prefix("Digit")) {
+        let mut chars = rest.chars();
+        return match (chars.next(), chars.next()) {
+            (Some(ch), None) => us(ch.to_ascii_lowercase()),
+            _ => None,
+        };
+    }
+    if let Some(n) = code.strip_prefix("Numpad").and_then(|n| n.parse::<u16>().ok()).filter(|n| *n <= 9) {
+        return Some(0x60 + n);
+    }
+    let name = match code {
+        "Enter" => "return".to_string(),
+        "ContextMenu" => "menu".to_string(),
+        _ => code.strip_prefix("Arrow").unwrap_or(code).to_lowercase(),
+    };
+    named(&name)
+}
+
 /// Signs typed with shift on a US keyboard, and the key under them.
 pub fn shifted(ch: char) -> Option<char> {
     let (from, to) = ("!@#$%^&*()_+{}|:\"<>?~", "1234567890-=[]\\;',./`");

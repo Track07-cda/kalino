@@ -6,7 +6,7 @@
 
 use crate::menu::{self, Providers};
 use crate::prompt::say;
-use crate::providers::{chat_form, keyed, provider_of, providers_file, saved, value, Cfg, SettingsError};
+use crate::providers::{acts_in_one_call, chat_form, keyed, provider_of, providers_file, saved, value, Cfg, SettingsError};
 use crate::screen;
 use crate::session::{Begun, Engine, Options, Window};
 use crate::start::{agent_gone, fetch_again, how_to_pick, ready, untyped};
@@ -20,7 +20,7 @@ use kalino_desktop::link::Fault;
 use kalino_desktop::osworld::{OSWorldDesktop, Options as Guest};
 use kalino_desktop::own;
 use kalino_engine::ears::{agent_mic, clip_mic, hear, hear_at, speak, start_message, Clip};
-use kalino_engine::live::{live_core, live_voice_core, r3, Ask, Listen, Live, RunResult, Setup, LIVE_SESSION, UNOPENED};
+use kalino_engine::live::{live_core, live_voice_core, r3, Ask, Listen, Live, Pieces, RunResult, Setup, LIVE_SESSION, UNOPENED};
 use kalino_engine::machine::{Core, CoreConfig};
 use kalino_engine::terminal::{Conversation, Echo, Terminal, Timeline, View};
 use kalino_judge::safety::{kind_name, ACT_KINDS};
@@ -30,6 +30,7 @@ use kalino_planner::vlm::{Settings, VLMPlanner};
 use kalino_voice::endpoint::{Endpointer, Judge, HOLD, THETA};
 use kalino_voice::gateway::Ears;
 use kalino_voice::listen::PAUSE;
+use kalino_wire::display::DISPLAYS;
 use serde_json::{json, Map, Value};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -56,7 +57,7 @@ pub struct NoModel {
 
 impl Planner for NoModel {
     fn plan(&self, _req: &Plan) -> Result<Decision, Failed> {
-        Ok(Decision { kind: "say".into(), text: tr("No model yet: {how}, and ask again.", &[("how", &tr(&self.how, &[]))]),
+        Ok(Decision { kind: "say".into(), text: tr("No model selected: {how}, then try again.", &[("how", &tr(&self.how, &[]))]),
                       ..Decision::default() })
     }
 
@@ -67,13 +68,15 @@ impl Planner for NoModel {
 
 /// A planner made for a session, and what its record says of it: what Python calls that planner (its class's name),
 /// and for a Qwen on one's own server (VLMPlanner) the kind of server it is (vllm, llama.cpp, ollama or "") and whether
-/// every request takes all of its pictures again; and what the user is told of it before it plans ("" when nothing):
-/// that the plan offers its model no fast mode.
+/// every request takes all of its pictures again; for a ChatGPT plan whether it asks in fast mode (asked for, and
+/// offered); and what the user is told of it before it plans ("" when nothing): that the plan offers its model no
+/// fast mode.
 #[derive(Clone)]
 pub struct Made {
     pub planner: Arc<dyn Planner>,
     pub name: &'static str,
     pub server: Option<(String, bool)>,
+    pub fast: Option<bool>,
     pub note: String,
 }
 
@@ -99,7 +102,7 @@ fn qwen_dialect(session: &Options, model: &str) -> String {
 fn dialect_of(kind: &str, model: &str, session: &Options) -> Result<String, SettingsError> {
     Ok(if kind == "claude" {
         "claude".into()
-    } else if kind == "chatgpt" || chat_form(kind, model, &providers_file())? {
+    } else if acts_in_one_call(kind, model, &providers_file())? {
         "chatgpt".into()
     } else {
         qwen_dialect(session, model)
@@ -117,8 +120,9 @@ fn dialect_of(kind: &str, model: &str, session: &Options) -> Result<String, Sett
 /// (api_think_cap: kalino start's, or --think-cap's); a Qwen to think_cap, by its server.
 pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -> Result<Made, String> {
     use kalino_models::chatgpt::{ChatGPTClient, Session, Sockets, SOCKET, SOCKETS};
+    use kalino_models::reply::Client;
     use kalino_planner::hosted::{HostedPlanner, Settings as Hosted};
-    let hosted = |planner: Arc<dyn Planner>, name: &'static str| Ok(Made { planner, name, server: None, note: String::new() });
+    let hosted = |planner: Arc<dyn Planner>, name: &'static str| Ok(Made { planner, name, server: None, fast: None, note: String::new() });
     let store = providers_file();
     let fails = |e: SettingsError| e.0;
     let model = value(cfg, "model");
@@ -141,16 +145,17 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
     let format = || kalino_planner::chatgpt::ChatGPT::new(session.act_most.max(1) as usize);
     if kind == "chatgpt" {
         let account = Arc::new(Session::new(Path::new(&session.chatgpt_store).to_path_buf()));
-        let mut client = ChatGPTClient::new(&model, account, Arc::new(Sockets::new(SOCKET, SOCKETS)));
+        let client = ChatGPTClient::new(&model, account, Arc::new(Sockets::new(SOCKET, SOCKETS)));
         // as Codex: fast mode asked for unless the plan's catalog says the model has none
-        client.fast = session.fast && !matches!(client.offers_fast(kalino_models::chatgpt::API), Ok(Some(false)));
-        let note = if session.fast && !client.fast {
-            tr("The plan offers no fast mode for {model}, so it runs at the usual speed", &[("model", &model)])
+        let fast = client.set_fast(session.fast && !matches!(client.offers_fast(kalino_models::chatgpt::API), Ok(Some(false))));
+        let note = if session.fast && !fast {
+            tr("The plan has no fast mode for {model}; it runs at normal speed", &[("model", &model)])
         } else {
             String::new()
         };
+        let fast = Some(fast);
         let made = hosted(Arc::new(HostedPlanner::new(Box::new(client), format(), chat)), "ChatGPTPlanner")?;
-        return Ok(Made { note, ..made });
+        return Ok(Made { note, fast, ..made });
     }
     let ledger = if crate::providers::capped(kind, &store).map_err(fails)? {
         let cap = kalino_models::spend::cap_of(&value(cfg, "cap")).unwrap_or(0.0);
@@ -196,7 +201,7 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
         delta: session.delta, delta_whole: session.delta_whole as usize, image_max: session.keep_pictures as usize,
         fold: session.fold as usize, ..Settings::new(&url, &model)
     };
-    Ok(Made { planner: Arc::new(VLMPlanner::new(s)), name: "VLMPlanner", server: Some((backend.to_string(), resend)),
+    Ok(Made { planner: Arc::new(VLMPlanner::new(s)), name: "VLMPlanner", server: Some((backend.to_string(), resend)), fast: None,
               note: String::new() })
 }
 
@@ -220,10 +225,17 @@ fn ctrl_c() -> Arc<AtomicBool> {
     pressed
 }
 
+/// Whether the agent's microphone is asked for with what the computer plays beside it, for the ears to take that out:
+/// where the agent gives it (its health says "played"), unless the session has echo off.
+fn played(health: &Map<String, Value>, o: &Options) -> bool {
+    o.echo && health.get("played") == Some(&json!(true))
+}
+
 /// The computer an agent drives, as its /health says: its platform ("" where none says), whether it opens apps by
 /// name, the user's own shortcuts there (an agent that says none has none told): each by its keys, with what it
-/// does where the agent says (a system shortcut turned off); one with no keys is passed over; and whether its desktop
-/// serves the list of the front window's controls (`controls`: the desktop's serves("elements")).
+/// does where the agent says (a system shortcut turned off); one with no keys is passed over; whether its desktop
+/// serves the list of the front window's controls (`controls`: the desktop's serves("elements")); and how many displays
+/// it has.
 fn machine_of(health: &Map<String, Value>, controls: bool) -> Machine {
     let platform = match health.get("platform") {
         None | Some(Value::Null) => String::new(),
@@ -233,7 +245,9 @@ fn machine_of(health: &Map<String, Value>, controls: bool) -> Machine {
     let shortcuts = health.get("shortcuts").and_then(Value::as_array).into_iter().flatten()
         .map(|v| Shortcut { keys: text(v, "keys"), does: text(v, "does"), off: v.get("off") == Some(&json!(true)) })
         .filter(|s| !s.keys.is_empty()).take(20).collect();
-    Machine { platform, apps: health.get("apps") == Some(&json!(true)), shortcuts, controls }
+    let displays = health.get(DISPLAYS).and_then(Value::as_array).map_or(0, Vec::len);
+    Machine { platform, apps: health.get("apps") == Some(&json!(true)), shortcuts, controls, displays,
+              island: health.get("island") == Some(&json!(true)) }
 }
 
 /// How kalino start and kalino live reach the agent at --computer: the picture as asked, and the list of the front
@@ -302,7 +316,7 @@ struct Heard {
     hearer: Hearer,
     said: Said,
     /// the agent's microphone, opened already: kalino start opens it before it tells the user they may speak
-    opened: Mutex<Option<Mic>>,
+    opened: Mutex<Option<Pieces>>,
 }
 
 impl Heard {
@@ -331,8 +345,6 @@ type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::ne
 type Endpointing = Box<dyn FnMut(&[u8]) -> bool + Send>;
 /// Each recording's turn, the windows its judge judged it by.
 type Windows = Arc<Mutex<Vec<Arc<Mutex<Vec<Value>>>>>>;
-/// A microphone's pieces as they come; the last item says why it stopped.
-type Mic = Box<dyn Iterator<Item = Result<Vec<u8>, String>> + Send>;
 /// What said() gives the run: the microphone listened to, the requests the recordings are (the first and the rest),
 /// and the gateway started here for them.
 type Listening = (Option<Listen>, Option<(Ask, Vec<Ask>)>, Option<kalino_voice::gateway::Served>);
@@ -476,7 +488,7 @@ pub fn live(o: Options) -> i32 {
         let health = match desk.health() {
             Ok(h) => h,
             Err(Trouble::Link(Fault::Token)) => {
-                screen::print(&tr("kalino-agent at {url} does not take the token in {file}: copy the one from that computer",
+                screen::print(&tr("kalino-agent at {url} rejected the token in {file}: copy the token from that computer",
                                   &[("url", &o.computer), ("file", &o.computer_token_file)]));
                 return 2;
             }
@@ -489,11 +501,11 @@ pub fn live(o: Options) -> i32 {
         let missing = lacks(&health, !o.mic.is_empty());
         if !missing.is_empty() {
             let allow = own::system_of(&machine.platform).allow;
-            screen::print(&tr("That computer still needs these permissions: {missing} (in {where} there)",
+            screen::print(&tr("That computer is missing these permissions: {missing} (in {where} on that computer)",
                               &[("missing", &missing.join(", ")), ("where", &tr(allow, &[]))]));
             return 2;
         }
-        (Arc::new(desk), machine, health.get("played") == Some(&json!(true)), token)
+        (Arc::new(desk), machine, played(&health, &o), token)
     } else {
         let token = if o.agent_token_file.is_empty() {
             String::new()
@@ -574,7 +586,7 @@ fn started(begun: Begun) -> i32 {
     };
     let health = desk.health().unwrap_or_default();
     let machine = machine_of(&health, desk.serves("elements"));
-    let played = health.get("played") == Some(&json!(true));
+    let played = played(&health, &session);
     let mut unopened = None;
     let heard = match ears.filter(|_| voice) {
         None => None,
@@ -637,7 +649,7 @@ fn run(r: Run) -> i32 {
     };
     if !o.dangerously_skip_approvals.is_empty() {
         let kinds: Vec<String> = o.dangerously_skip_approvals.iter().map(|k| kind_name(k)).collect();
-        screen::print(&tr("{kinds}: done without asking you first.", &[("kinds", &kalino_base::lang::listed(&kinds))]));
+        screen::print(&tr("{kinds}: done without confirmation.", &[("kinds", &kalino_base::lang::listed(&kinds))]));
     }
     let listened = r.heard.as_ref().is_some_and(Heard::listened);    // a microphone, listened to all the run
     let recordings = match r.heard.as_ref().map(|h| &h.said) {
@@ -655,11 +667,13 @@ fn run(r: Run) -> i32 {
         CoreConfig { commit: "final".into(), ..live_voice_core() }
     } else {                                                     // ahead and hold: early model's
         CoreConfig { early: o.early.clone(), ahead: o.ahead != 0 && o.early == "model", hold: hold.into(),
-                     pause_is_done: true, ..live_voice_core() }
+                     hold_follows_words: true, pause_is_done: o.pause_is_done && o.early == "probe",
+                     ..live_voice_core() }
     };
     let spoken = if listened || recordings > 0 && !o.wait_final { voice_core } else { live_core() };
     let config = CoreConfig { session: one_after_another, asks, check_done: o.check_done,
                               reads_controls: r.desk.serves("elements_at"), ..spoken };
+    let heard_as = (config.commit == "partial").then_some(config.pause_is_done);   // for the record
     // at each lull, the request the words would make is read into the model's cache (--early prefill)
     let prefill = spoken_to(o) && !o.wait_final && o.early == "prefill";
     let terminal = Arc::new(Terminal::stdio());
@@ -745,7 +759,7 @@ fn run(r: Run) -> i32 {
         windows.lock().unwrap_or_else(|e| e.into_inner()).iter()
             .map(|w| Value::Array(w.lock().unwrap_or_else(|e| e.into_inner()).clone())).collect()
     };
-    let summary = record(&r, &dialect, &live, &result, &made.lock().unwrap_or_else(|e| e.into_inner()), windows);
+    let summary = record(&r, &dialect, heard_as, &live, &result, &made.lock().unwrap_or_else(|e| e.into_inner()), windows);
     let kept = std::fs::write(r.out.join("result.json"),
                               kalino_base::json::dumps(&summary, kalino_base::json::Style { indent: Some(1), ascii: false }));
     // what of the record could not be written (a full disk, a folder that may not be written) is said, not where it is
@@ -775,7 +789,7 @@ fn said(h: &Heard, o: &Options, live: &Live, windows: &Windows) -> Result<Listen
     let start = start_message(&o.context, &o.hotwords);
     let s = live.s.clone();
     let over = move || s.is_over();
-    let listen = |mic: Mic, channels: usize| match &h.hearer {
+    let listen = |mic: Pieces, channels: usize| match &h.hearer {
         Hearer::Here(ears) => hear(mic, ears.clone(), start.clone(), channels, over.clone()),
         Hearer::At(url) => hear_at(url.clone(), mic, start.clone(), channels, over.clone()),
     };
@@ -787,7 +801,10 @@ fn said(h: &Heard, o: &Options, live: &Live, windows: &Windows) -> Result<Listen
                 Some(mic) => mic,
                 None => agent_mic(&o.mic, token, *played)?,
             };
-            Ok((Some(listen(Box::new(live.s.microphone(mic, channels)), channels)), None, None))
+            // asked for again whenever its stream ends (a device unplugged), as long as the run goes on
+            let (at, token, played) = (o.mic.clone(), token.clone(), *played);
+            let again = Box::new(move || agent_mic(&at, &token, played));
+            Ok((Some(listen(Box::new(live.s.microphone_again(mic, channels, again)), channels)), None, None))
         }
         Said::Clips(paths) => Ok((Some(listen(clip_mic(paths, o.gap, CLIPS_TAIL), 1)), None, None)),
         Said::Requests(clips) => {
@@ -852,6 +869,7 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
         kept.lock().unwrap_or_else(|e| e.into_inner()).push(m.clone());
         Ok(m.planner)
     });
+    let running = live.s.clone();
     let tune: menu::Tune = Box::new(move |name: &str, value: &Value| {
         let mut session = tuned.lock().unwrap_or_else(|e| e.into_inner());
         match name {
@@ -860,6 +878,7 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
             "steps" => session.act_most = crate::config::steps_of(value),
             _ => {}
         }
+        running.tune(name, value)
     });
     let (hand, said) = told(terminal.clone(), r.session.conversation, move |planner, name| s.use_planner(planner, name));
     let typing: menu::Typing = Box::new(move |line: &str| typed.typed(line));
@@ -876,7 +895,7 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
             Ok(m) => {
                 let m = m.on(r.desk.clone()).typing(typing);
                 let m = match r.agent.clone() {
-                    Some(agent) => m.retry(Arc::new(move || fetch_again(&agent))),
+                    Some(agent) => m.retry(Arc::new(move |turns_only| fetch_again(&agent, turns_only))),
                     None => m,
                 };
                 Arc::new(Mutex::new(m))
@@ -893,7 +912,7 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
     }
     if o.follow {                                // after kalino logout there, no model: how to pick one is said
         let how = how_to_pick(own::system_of(&r.machine.platform), o.window);
-        let none = Made { planner: Arc::new(NoModel { how: how.to_string() }), name: "NoModel", server: None,
+        let none = Made { planner: Arc::new(NoModel { how: how.to_string() }), name: "NoModel", server: None, fast: None,
                           note: String::new() };
         made.lock().unwrap_or_else(|e| e.into_inner()).push(none.clone());
         m.lock().unwrap_or_else(|e| e.into_inner()).follows(none.planner);
@@ -956,10 +975,11 @@ fn holds(o: &Options, said: Option<&Said>) -> (f64, Option<f64>) {
     if !o.hold_by_ear {
         return (o.hold, None);
     }
+    let hold = o.hold * kalino_voice::levels::hold_times();       // longer where the pauses are
     match said {
         Some(Said::Requests(_)) if !o.open_mic => (0.0, None),
-        Some(Said::Agent { .. }) => (o.hold, Some(o.hold)),
-        _ => (o.hold, None),
+        Some(Said::Agent { .. }) => (hold, Some(hold)),
+        _ => (hold, None),
     }
 }
 
@@ -984,9 +1004,26 @@ fn call_of(c: &Call) -> Value {
     Value::Object(m)
 }
 
+/// What the run's record has of this kalino's own, each said where it applies, so that a record of a session without
+/// them is as Python's: its switches set (stream_acts, blind, act_most), whether words that held still were asked
+/// about as finished (`pause_is_done`, where the words are planned from as they come), whether the list of the front
+/// window's controls went beside each picture (on an agent's computer, `machine`'s), and whether the ChatGPT plan was
+/// asked in fast mode (`fast`, its planner's), these three recorded nowhere until 12-28; and echo off, where it was.
+fn own_record(o: &Options, machine: &Machine, pause_is_done: Option<bool>, fast: Option<bool>) -> Vec<(&'static str, Value)> {
+    let controls = if machine.controls { "on" } else { "off" };
+    [(o.stream_acts, "stream_acts", json!(true)), (o.blind, "blind", json!(true)),
+     (o.act_most != Options::default().act_most, "act_most", json!(o.act_most)),
+     (pause_is_done.is_some(), "pause_is_done", json!(pause_is_done)),
+     (!o.computer.is_empty(), "controls", json!(controls)), (fast.is_some(), "fast", json!(fast)),
+     (!o.echo, "echo", json!("off"))]
+        .into_iter().filter(|(on, _, _)| *on).map(|(_, k, v)| (k, v)).collect()
+}
+
 /// The run's record (result.json), as Python's session.live writes it: how the session was set, the run in numbers,
-/// what was said, every request to the model, each pass of observe, plan and act, and how the desktop waited.
-fn record(r: &Run, dialect: &str, live: &Live, result: &RunResult, made: &[Made], windows: Vec<Value>) -> Value {
+/// what was said, every request to the model, each pass of observe, plan and act, and how the desktop waited, with
+/// this kalino's own (own_record).
+fn record(r: &Run, dialect: &str, pause_is_done: Option<bool>, live: &Live, result: &RunResult, made: &[Made],
+          windows: Vec<Value>) -> Value {
     let o = &r.session;
     let heard = r.heard.as_ref().is_some_and(Heard::listened);     // a microphone (Python's mic is not None)
     let voices = &o.voice;
@@ -1029,11 +1066,8 @@ fn record(r: &Run, dialect: &str, live: &Live, result: &RunResult, made: &[Made]
     put("regroup", json!(o.regroup));
     put("warm", json!(!o.no_warm));
     put("look", json!(o.look));
-    for (on, k, v) in [(o.stream_acts, "stream_acts", json!(true)), (o.blind, "blind", json!(true)),
-                       (o.act_most != Options::default().act_most, "act_most", json!(o.act_most))] {
-        if on {                                   // said where set: a record of a session without them is as before
-            put(k, v);
-        }
+    for (k, v) in own_record(o, &r.machine, pause_is_done, about(planner).and_then(|m| m.fast)) {
+        put(k, v);
     }
     put("jpeg", json!(o.jpeg));
     put("picture_width", json!(o.picture_width));

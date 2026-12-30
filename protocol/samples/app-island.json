@@ -1,0 +1,13 @@
+{
+ "host": {
+  "island": {
+   "docked": true,
+   "notch": [
+    186,
+    32
+   ]
+  },
+  "level": 0.4,
+  "over": false
+ }
+}

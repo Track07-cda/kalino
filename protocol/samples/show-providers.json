@@ -222,6 +222,62 @@
     "providers": []
    }
   ],
+  "speech": {
+   "use": "local",
+   "providers": [
+    {
+     "id": "local",
+     "title": "On this computer",
+     "detail": "",
+     "ready": true,
+     "needs": [],
+     "fields": []
+    },
+    {
+     "id": "soniox",
+     "title": "Soniox",
+     "detail": "missing: API key",
+     "ready": false,
+     "needs": [
+      "key"
+     ],
+     "fields": [
+      {
+       "name": "key",
+       "title": "API key",
+       "missing": true,
+       "secret": true,
+       "set": false
+      }
+     ]
+    },
+    {
+     "id": "volcengine",
+     "title": "Volcengine",
+     "detail": "missing: App ID, Access token",
+     "ready": false,
+     "needs": [
+      "app_id",
+      "key"
+     ],
+     "fields": [
+      {
+       "name": "app_id",
+       "title": "App ID",
+       "missing": true,
+       "value": ""
+      },
+      {
+       "name": "key",
+       "title": "Access token",
+       "missing": true,
+       "secret": true,
+       "set": false
+      }
+     ]
+    }
+   ]
+  },
   "update": {
    "version": "",
    "busy": false

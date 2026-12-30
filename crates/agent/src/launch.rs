@@ -75,8 +75,16 @@ fn pipe(port: u16) {
 
 static LOGGER: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 
-/// How the agent was started, for the platform's part: whether it watches the keys (--keys); whether it is the app the
-/// user opened (--app), which runs the core as its child on this agent, its token in `token_file`.
+/// The argument that starts the agent as the app the user opened.
+pub const APP: &str = "--app";
+
+/// Whether the agent is started as the app the user opened (APP).
+pub fn as_app() -> bool {
+    std::env::args().skip(1).any(|a| a == APP)
+}
+
+/// How the agent was started, for the platform's part: whether it watches the keys (unless --no-keys); whether it is
+/// the app the user opened (--app), which runs the core as its child on this agent, its token in `token_file`.
 pub struct Started {
     pub keys: bool,
     pub app: bool,
@@ -90,7 +98,7 @@ pub fn start(real_desktop: impl FnOnce() -> Arc<dyn Desktop>, log: fn(&str),
     let mut token: Option<String> = None;
     let mut file = kalino_wire::folder::agent_token();
     let mut fake = false;
-    let mut keys = false;
+    let mut keys = true;
     let mut app = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -100,12 +108,12 @@ pub fn start(real_desktop: impl FnOnce() -> Arc<dyn Desktop>, log: fn(&str),
             "--no-token" if allow_no_token => token = Some(String::new()),
             "--token-file" => file = args.next().map(PathBuf::from).unwrap_or_else(|| fail("--token-file needs a path")),
             "--fake" => fake = true,
-            "--keys" => keys = true,
-            "--app" => app = true,
+            "--no-keys" => keys = false,
+            APP => app = true,
             "--pipe" => return pipe(args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| fail("--pipe needs a port"))),
             "-h" | "--help" => {
                 let extra = if allow_no_token { " | --no-token" } else { "" };
-                println!("kalino-agent [--port {PORT}] [--token-file PATH | --token T{extra}] [--keys] [--fake] [--app] | --pipe PORT");
+                println!("kalino-agent [--port {PORT}] [--token-file PATH | --token T{extra}] [--no-keys] [--fake] [--app] | --pipe PORT");
                 return;
             }
             _ => fail(&format!("unknown argument {a}")),

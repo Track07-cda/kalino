@@ -1,13 +1,14 @@
 //! The agent's hands: mouse, keyboard and wheel events sent as the user's own would come (SendInput), each marked
-//! so the watch on the user's hand can tell them from the user's. Positions arrive in logical units and go out in
-//! pixels of the primary screen. Text goes as the keys that type it (keys::strokes), and as Unicode characters where
-//! the keyboard has no key for them or an input method (Pinyin, say) would catch the letters; an editor that cannot keep
-//! up with keys is given it whole (Board::lags). Nothing goes while the user holds a modifier, which would make a shortcut
-//! of a letter, or where Windows would drop it without a word (ready).
+//! so the watch on the user's hand can tell them from the user's. Positions are pixels of the virtual screen, every
+//! monitor's together (the agent maps those of its API through the display in use). Text goes as the keys that type
+//! it (keys::strokes), and as Unicode characters where the keyboard has no key for them or an input method (Pinyin,
+//! say) would catch the letters; an editor that cannot keep up with keys is given it whole (Board::lags). Nothing goes
+//! while the user holds a modifier, which would make a shortcut of a letter, or where Windows would drop it without a
+//! word (ready).
 
 use super::access;
 use super::board::{held, Board};
-use super::screen::{pixels, scale};
+use super::screen::virtual_screen;
 use crate::keys::{self, KeyStroke, Modifier, Typed};
 use crate::wire::{bad, unable, Error};
 use std::sync::Mutex;
@@ -31,7 +32,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const TAKE_MS: u32 = 5000;
 
 pub struct Input {
-    left: Mutex<(f64, f64)>,     // where the last action left the pointer, in logical units
+    left: Mutex<(f64, f64)>,     // where the last action left the pointer, in pixels
     down: Mutex<Vec<u16>>,       // the modifiers an action has pressed and not let go of yet
 }
 
@@ -56,6 +57,14 @@ fn unicode(unit: u16, down: bool) -> INPUT {
         dwFlags: flags, time: 0, dwExtraInfo: MARK } } }
 }
 
+/// A key no keyboard has (0xE8) pressed and let go, marked as Kalino's own: sent once a shortcut of Alt or Win with a
+/// key has been pressed, so that letting go of Alt does not open the menu of the app in front, nor Win the Start menu.
+pub fn masked() {
+    let key = |down: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8),
+        wScan: 0, dwFlags: if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP }, time: 0, dwExtraInfo: MARK } } };
+    let _ = send(&[key(true), key(false)]);
+}
+
 /// Send events as one batch, nothing of the user's in between.
 pub fn send(events: &[INPUT]) -> Result<(), Error> {
     if events.is_empty() {
@@ -69,17 +78,17 @@ pub fn send(events: &[INPUT]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The pixel of the primary screen a point in logical units is on.
+/// The pixel a point is on.
 fn pixel(p: (f64, f64)) -> POINT {
-    let s = scale();
-    POINT { x: (p.0 * s).floor() as i32, y: (p.1 * s).floor() as i32 }
+    POINT { x: p.0.floor() as i32, y: p.1.floor() as i32 }
 }
 
-/// The pointer to a point in logical units, in SendInput's absolute coordinates (0 to 65535 across the primary screen).
+/// The pointer to a point, in SendInput's absolute coordinates over the virtual screen (0 to 65535 across all the
+/// monitors together).
 fn move_to(x: f64, y: f64) -> INPUT {
-    let ((w, h), p) = (pixels(), pixel((x, y)));
-    let to = |v: i32, n: i32| ((v as f64 + 0.5) * 65536.0 / n as f64).round().clamp(0.0, 65535.0) as i32;
-    mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, to(p.x, w), to(p.y, h), 0)
+    let ((vx, vy, w, h), p) = (virtual_screen(), pixel((x, y)));
+    let to = |v: i32, n: i32| ((v as f64 + 0.5) * 65536.0 / n.max(1) as f64).round().clamp(0.0, 65535.0) as i32;
+    mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, to(p.x - vx, w), to(p.y - vy, h), 0)
 }
 
 fn find(board: &Board, name: &str) -> Result<(u16, bool), Error> {
@@ -130,7 +139,7 @@ impl Input {
         Input { left: Mutex::new((-1e9, -1e9)), down: Mutex::new(Vec::new()) }
     }
 
-    /// Where the last action left the pointer, in logical units.
+    /// Where the last action left the pointer, in pixels.
     pub fn placed(&self) -> (f64, f64) {
         *self.left.lock().unwrap()
     }
@@ -153,14 +162,13 @@ impl Input {
         access::check(at.map(pixel))
     }
 
-    /// Where the pointer is, in logical units.
+    /// Where the pointer is, in pixels.
     pub fn pointer() -> (f64, f64) {
         let mut p = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut p);
         }
-        let s = scale();
-        (p.x as f64 / s, p.y as f64 / s)
+        (p.x as f64, p.y as f64)
     }
 
     pub fn click(&self, at: (f64, f64), button: &str, count: i64, hold: &[Modifier]) -> Result<(), Error> {

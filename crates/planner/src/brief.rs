@@ -8,15 +8,17 @@ use fancy_regex::Regex;
 use kalino_base::exceptions::Exception;
 use kalino_base::frames::{data_url, picture_size, shrunk};
 use kalino_base::lang;
-use kalino_base::lexicon::{button_said, step_words};
+use kalino_base::lexicon::{button_said, sent_back_line, step_words};
 use kalino_base::protocol::{period, step_parts, CheckDone, CheckYes, Decision, Element, Json, Observation, Plan, Record,
                             Step, Words, RAN_IN_PART};
-use kalino_base::protocol::{not_known, not_known_of, ran_in_part, ran_in_part_of, Since, CONTROL, REF, ROLE, UNTIL};
+use kalino_base::protocol::{not_known, not_known_of, ran_in_part, ran_in_part_of, Rect, Since, CONTROL, REF, ROLE,
+                            UNTIL};
 use kalino_base::py;
 use kalino_models::api::{self, ApiError};
 use kalino_models::chatgpt::APP_NAME;
 use kalino_models::reply::CUT_SHORT;
 use kalino_wire::controls::{secret, ELEMENTS};
+use kalino_wire::display::{Display, AT, DISPLAY, FOLLOW, ISLAND, SWITCH};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -78,7 +80,8 @@ pub const UNFINISHED: &str = "A second look at this screen, against the user's w
 // reads a plain yes to it as a no.
 pub const YES_QUESTION: &str = "An assistant operating a computer for the user was about to take this step: {step}\n\
     It stopped and asked the user:\n{asked}\nThe user answered:\n{answer}\n\n\
-    Does the answer say yes to that step? Answer yes or no on the first line.";
+    What does the answer say? 1: no, or not to that step. 2: yes to that step. 3: yes to that step and to the ones \
+    like it that follow. Answer 1, 2 or 3 on the first line.";
 // Words heard with nothing going on are read by a request of their own for whether they were said to Kalino at all.
 // The model that acts is there to help, and answers much of the talk it hears whatever it is told; asked only this,
 // the same model tells the two apart.
@@ -208,10 +211,16 @@ pub fn yes_question(c: &CheckYes) -> String {
         .replace("{answer}", &c.answer)
 }
 
-/// Whether the answer to YES_QUESTION is yes: a first line that is the word alone, in a reply not cut short.
-pub fn yes_answer(text: &str, stop: &str) -> bool {
-    let (yes, all) = yes_lines(text);
-    yes && !CUT_SHORT.contains(&stop) && found(r"(?i)^yes\W*$", &all[0]).is_some()
+/// The answer to YES_QUESTION, (yes, and to the ones like it too): a first line that is its number alone, or the word
+/// yes alone, in a reply not cut short; anything else is a no.
+pub fn yes_answer(text: &str, stop: &str) -> (bool, bool) {
+    let first = lines(text.trim()).into_iter().map(|l| strip(l, trim_marks()).to_string()).find(|l| !l.is_empty());
+    match first.as_deref() {
+        _ if CUT_SHORT.contains(&stop) => (false, false),
+        Some("3") => (true, true),
+        Some(l) => (l == "2" || found(r"(?i)^yes$", l).is_some(), false),
+        None => (false, false),
+    }
 }
 
 /// What the model hears about its last action when it did not run ("" when it ran): why, when there is a why.
@@ -600,8 +609,9 @@ pub trait Planner: Send + Sync {
         Ok(false)
     }
 
-    /// Whether the user's words say yes to the step put to them. One that cannot tell fails, and that is a no.
-    fn check_yes(&self, _c: &CheckYes) -> Result<bool, Failed> {
+    /// Whether the user's words say yes to the step put to them, and to the ones like it that follow too. One that
+    /// cannot tell fails, and that is a no.
+    fn check_yes(&self, _c: &CheckYes) -> Result<(bool, bool), Failed> {
         Err(Failed::Unable("this model cannot read the answer"))
     }
 
@@ -662,6 +672,81 @@ pub trait Planner: Send + Sync {
     fn in_pieces(&self) -> bool {
         false
     }
+
+    /// Its conversation so far, for a planner that takes the session over from it (take_over): nothing from one that
+    /// keeps none.
+    fn handover(&self) -> Handover {
+        Handover::default()
+    }
+
+    /// It takes the session over from another planner, whose conversation was `earlier` (that one's handover), when the
+    /// user picks another model: its requests tell it in front of all that comes after, as plain lines (handed_over),
+    /// no earlier screenshot.
+    fn take_over(&self, _earlier: Handover) {}
+
+    /// A setting changed while the session runs (the settings' effort, fast or steps, with its value there): whether
+    /// this planner takes it as it is, its conversation kept. One that does not is made anew with it.
+    fn tune(&self, _name: &str, _value: &Value) -> bool {
+        false
+    }
+}
+
+/// A conversation as a planner hands it over to the one that takes the session over (Planner::handover): its older
+/// part in words where it has them (a summary, what it was handed itself), and each step the core took a reply of.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Handover {
+    pub summary: String,
+    pub steps: Vec<Handed>,
+}
+
+/// One step handed over: the user's words it was asked with, the model's words in its reply (its calls taken out), and
+/// how many of the runtime's records there were when it was asked (its actions' are the records after them).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Handed {
+    pub heard: Heard,
+    pub said: String,
+    pub seen: usize,
+}
+
+/// What a planner that takes the session over hears first of the conversation before it (handed_over).
+pub const EARLIER: &str = "Earlier in this session another model worked for me; its screenshots are gone. What was said \
+    and done, oldest first:";
+/// The model's words in a step handed over.
+pub const MODEL_SAID: &str = "The model said: ";
+
+/// A conversation handed over (Handover) as plain lines any model reads, no picture, or "" for one with nothing in it:
+/// EARLIER, its older part in words, then each step: the user's words new in it, laid out as a request lays them out
+/// (`spoken`: the microphone on), the model's words, and each of the runtime's records since it was asked (from
+/// `history`, the next request's) as an action by its words with what became of it, numbered, as BROKE_OFF says it
+/// (answers). What a collapsed or summarized step keeps of a conversation in one form, for another.
+pub fn handed_over(h: &Handover, history: &[Record], spoken: bool) -> String {
+    if h.summary.is_empty() && h.steps.is_empty() {
+        return String::new();
+    }
+    let heard: Vec<Heard> = h.steps.iter().map(|s| s.heard.clone()).collect();
+    let words = laid_out(&heard, spoken, "");
+    let mut lines = vec![EARLIER.to_string()];
+    if !h.summary.is_empty() {
+        lines.push(h.summary.clone());
+    }
+    let mut n = 0;
+    for (k, step) in h.steps.iter().enumerate() {
+        if !words[k].is_empty() {
+            lines.push(words[k].clone());
+        }
+        if !step.said.is_empty() {
+            lines.push(format!("{MODEL_SAID}{}", step.said));
+        }
+        let upto = h.steps.get(k + 1).map_or(history.len(), |s| s.seen).min(history.len());
+        for r in &history[step.seen.min(upto)..upto] {
+            n += 1;
+            let what = if r.action.label.is_empty() { &r.action.kind } else { &r.action.label };
+            let each = [(step_parts(&r.action.kind, &r.action.args).len().max(1), String::new())];
+            let answer = answers(&each, &became(std::slice::from_ref(r))).remove(0).0;
+            lines.push(format!("{n}. {what}: {answer}"));
+        }
+    }
+    lines.join("\n")
 }
 
 /// The user's words as one request has them: its utterances, numbered across the session from `first`, each as the
@@ -700,30 +785,61 @@ impl Heard {
         let k = k as usize;
         let coming = self.partial && k == self.said.len() - 1;
         let text = &self.said[k].text;
-        Some((if coming { text.trim_end_matches(|c: char| end_marks().contains(c)).to_string() } else { text.clone() },
-              coming))
+        Some((if coming { without_end(text).to_string() } else { text.clone() }, coming))
     }
+
+    /// Utterance n as this picture tells it (get), and whether it is told as still coming: coming, and not held.
+    fn told(&self, n: i64) -> Option<Told> {
+        self.get(n).map(|(text, coming)| Told { still: coming && !self.held, text, coming })
+    }
+}
+
+/// An utterance as one picture told it: its words, whether they were still coming, and whether the model was told so
+/// (still: coming, not held still).
+#[derive(Clone)]
+struct Told {
+    text: String,
+    coming: bool,
+    still: bool,
+}
+
+impl Told {
+    /// Whether the model hears nothing new in `other`: the same words, an end stop aside, told alike as still coming
+    /// or not (words that held still, then final as they were, are the same words finished).
+    fn same(&self, other: &Told) -> bool {
+        without_end(&self.text) == without_end(&other.text) && self.still == other.still
+    }
+}
+
+/// Words without the stops at their end.
+fn without_end(text: &str) -> &str {
+    text.trim_end_matches(|c: char| end_marks().contains(c))
 }
 
 /// The user's words with each picture of a conversation, from what had been heard by each: every utterance once, with
 /// the picture that first heard it, as a chat reads. Each is an instruction; with the microphone on (`spoken`) one
 /// that was not typed comes as OVERHEARD. One still being spoken is marked so (STILL_SPEAKING), and more of it comes
-/// with each picture that heard more, until it is marked finished (DONE_SPEAKING). regroup "end": once finished, it
-/// reads whole with the picture that first heard it, the pieces it came in gone; "beat": so does one still coming.
+/// with each picture that heard more, until it is marked finished (DONE_SPEAKING). Words that held still (Heard's held)
+/// are told as they are, with no mark: once told so after being told as still coming, they are marked finished; once
+/// final as they were told, they are told nothing more (the model heard them whole already). regroup "end": once
+/// finished, it reads whole with the picture that first heard it, the pieces it came in gone (but where that picture
+/// told it so already); "beat": so does one still coming, told as the latest picture tells it. Until 12-28 words that
+/// held still after being told as still coming were told nothing (the model went on taking them for unfinished), and
+/// their final, an end stop more, was told again whole; "beat" marked them by the first picture's hold.
 pub fn laid_out(heard: &[Heard], spoken: bool, regroup: &str) -> Vec<String> {
-    let mut latest: HashMap<i64, (String, bool)> = HashMap::new();
+    let mut latest: HashMap<i64, Told> = HashMap::new();
     let mut came: BTreeSet<i64> = BTreeSet::new();
     for h in heard {
         for n in h.ids() {
-            let got = h.get(n).expect("an utterance of its own");
-            if got.1 {
+            let got = h.told(n).expect("an utterance of its own");
+            if got.coming {
                 came.insert(n);
             }
             latest.insert(n, got);
         }
     }
     let whole: BTreeSet<i64> = came.iter().copied()
-        .filter(|n| regroup == "beat" || (!regroup.is_empty() && !latest[n].1)).collect();
+        .filter(|n| regroup == "beat" || (!regroup.is_empty() && !latest[n].coming)).collect();
     let mut out = Vec::new();
     let mut told: Option<i64> = None;
     for (i, h) in heard.iter().enumerate() {
@@ -731,23 +847,25 @@ pub fn laid_out(heard: &[Heard], spoken: bool, regroup: &str) -> Vec<String> {
         for (k, w) in h.said.iter().enumerate() {
             let n = h.first + k as i64;
             let new = told.map_or(true, |t| n >= t);
-            let (said, coming) = if whole.contains(&n) { latest[&n].clone() } else { h.get(n).expect("its own") };
-            let was = if i > 0 { heard[i - 1].get(n) } else { None };
+            let own = h.told(n).expect("its own");
+            let now = if whole.contains(&n) && !latest[&n].same(&own) { latest[&n].clone() } else { own };
+            let was = if i > 0 { heard[i - 1].told(n) } else { None };
             if new {
                 let head = if spoken && !w.typed { OVERHEARD } else if !lines.is_empty() || told.is_some() {
                     "New instruction: " } else { "Instruction: " };
-                let still = coming && !h.held;
-                lines.push(format!("{head}{said}{}", if still { format!("\n{STILL_SPEAKING}") } else { String::new() }));
-            } else if came.contains(&n) && !whole.contains(&n) && Some((said.clone(), coming)) != was {
+                let still = if now.still { format!("\n{STILL_SPEAKING}") } else { String::new() };
+                lines.push(format!("{head}{}{still}", now.text));
+            } else if came.contains(&n) && !whole.contains(&n) && !was.as_ref().is_some_and(|w| w.same(&now)) {
                 let head = if spoken { OVERHEARD } else { "Instruction: " };
-                let mark = if coming && h.held {
-                    String::new()
-                } else if coming || was.as_ref().is_some_and(|w| w.1) {
-                    format!("\n{}", if coming { STILL_SPEAKING } else { DONE_SPEAKING })
+                let finished = was.as_ref().is_some_and(|w| w.still || w.coming && !now.coming);
+                let mark = if now.still {
+                    format!("\n{STILL_SPEAKING}")
+                } else if finished {
+                    format!("\n{DONE_SPEAKING}")
                 } else {
                     String::new()
                 };
-                lines.push(format!("{head}{said}{mark}"));
+                lines.push(format!("{head}{}{mark}", now.text));
             }
         }
         out.push(lines.join("\n"));
@@ -756,12 +874,22 @@ pub fn laid_out(heard: &[Heard], spoken: bool, regroup: &str) -> Vec<String> {
     out
 }
 
-/// Whether a turn planned from words still being spoken (`planned`) is spoken over in `now`: the utterance it was
-/// planned during is finished there, or lies before all of `now`'s. Its words and thinking answered words that were
-/// not whole yet, so the conversation then sends back its call alone, as it does a hushed turn's.
-pub fn spoken_over(planned: &Heard, now: &Heard) -> bool {
+/// Whether a turn planned from words still being spoken (`planned`) is spoken over in the words heard since (`since`,
+/// each later picture's, the latest last): the utterance it was planned during is finished in the latest, or lies
+/// before all of its words. Its words and thinking answered words that were not whole yet, so the conversation then
+/// sends back its call alone, as it does a hushed turn's. One planned from words that held still answered them as
+/// finished: it is spoken over only once a later picture has more of them than an end stop (until 12-28 their final
+/// cut its thinking, and the conversation sent before it no longer led the next one).
+pub fn spoken_over(planned: &Heard, since: &[&Heard]) -> bool {
     let n = planned.upto() - 1;
-    planned.partial && n >= planned.first && now.get(n).map_or(n < now.first, |(_, coming)| !coming)
+    if !planned.partial || n < planned.first {
+        return false;
+    }
+    if planned.held {
+        let read = planned.told(n).expect("its own").text;
+        return since.iter().any(|h| h.told(n).is_some_and(|t| without_end(&t.text) != without_end(&read)));
+    }
+    since.last().is_some_and(|now| now.get(n).map_or(n < now.first, |(_, coming)| !coming))
 }
 
 /// What to say when the latest actions go round (protocol's period); empty when they do not.
@@ -786,6 +914,10 @@ pub struct Machine {
     pub apps: bool,
     pub shortcuts: Vec<Shortcut>,
     pub controls: bool,
+    /// how many displays it has (one picture shows one of them: switch_display_tool)
+    pub displays: usize,
+    /// whether Kalino's own island is there to move (move_island_tool)
+    pub island: bool,
 }
 
 /// A key combination the user set for their own use, as the agent says in /health: its keys as a combo is written
@@ -844,6 +976,87 @@ pub fn open_app_tool() -> Tool {
     Tool { name: "open_app", text: "Open an app, or bring it to the front when it is open already. Use it whenever an \
                                     app is to be opened or switched to.",
            args: json!({"name": {"type": "string", "description": "the app's name"}}) }
+}
+
+/// A computer with several displays shows one in each screenshot (kalino_wire's display.rs).
+pub fn switch_display_tool() -> Tool {
+    Tool { name: SWITCH, text: "Have the screenshots after this one show another display of this computer.",
+           args: json!({DISPLAY: {"type": "integer", "description": format!(
+               "the display's number, or {FOLLOW} for the display with the front window")}}) }
+}
+
+/// Kalino's own island, put where it is asked to be (kalino_wire's display.rs).
+pub fn move_island_tool() -> Tool {
+    Tool { name: ISLAND, text: "Move your own island, the small bar at the top of a screen, to a place on a display of this \
+                                computer: its top middle goes there, and at the display's top edge it docks.",
+           args: json!({DISPLAY: {"type": "integer", "description": "the display's number"},
+                        AT: {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
+                             "description": "[x, y] as fractions of that display's width and height from its top \
+                                             left: [0.5, 0] is the middle of its top edge"}}) }
+}
+
+/// A call of move_island as its step, its place kept on the display; None without a display's number or a place.
+pub fn move_island(args: &Json) -> Option<Step> {
+    let n = args.get(DISPLAY).and_then(|v| kalino_wire::wire::number(Some(v))).filter(|n| n.is_finite())?;
+    let at: Vec<f64> = args.get(AT)?.as_array()?.iter().filter_map(|v| v.as_f64()).filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0)).collect();
+    (at.len() == 2).then(|| Step { kind: ISLAND.into(), args: Json::from_iter([(DISPLAY.to_string(), json!(n.round() as i64)),
+                                                                              (AT.to_string(), json!(at))]),
+                                   ..Step::default() })
+}
+
+/// A call of switch_display as its step; None without a number.
+pub fn switch_display(args: &Json) -> Option<Step> {
+    let n = args.get(DISPLAY).and_then(|v| kalino_wire::wire::number(Some(v))).filter(|n| n.is_finite())?;
+    Some(Step { kind: SWITCH.into(), args: Json::from_iter([(DISPLAY.to_string(), json!(n.round() as i64))]),
+                ..Step::default() })
+}
+
+/// What the model hears beside a screenshot of a computer with several displays (Observation.displays): each one by its
+/// number (switch_display takes it), where it lies from the main one and its size; which one the screenshot shows, and
+/// which one has the front window. "" for a computer with one.
+pub const DISPLAYS_TEXT: &str = "This computer has {count} displays: {list}. This screenshot shows display {shown}.";
+pub const FRONT_TEXT: &str = "The front window is on display {front}.";
+
+/// Where a display lies from another, display `n` (its number).
+fn side(d: &Display, of: &Display, n: usize) -> String {
+    let mut sides = Vec::new();
+    if d.y + d.h <= of.y {
+        sides.push("above");
+    } else if d.y >= of.y + of.h {
+        sides.push("below");
+    }
+    if d.x + d.w <= of.x {
+        sides.push("left of");
+    } else if d.x >= of.x + of.w {
+        sides.push("right of");
+    }
+    match sides.as_slice() {
+        [] => format!("overlapping display {n}"),
+        [one] => format!("{one} display {n}"),
+        [a, b] => format!("{a} and {b} display {n}"),
+        _ => unreachable!("one side each way at most"),
+    }
+}
+
+pub fn displays_said(obs: &Observation) -> String {
+    let d = &obs.displays;
+    if d.all.len() < 2 {
+        return String::new();
+    }
+    let main = d.all.iter().position(|x| x.main).unwrap_or(0);
+    let list: Vec<String> = d.all.iter().enumerate().map(|(i, x)| {
+        let (w, h) = x.size();
+        let place = if i == main { "the main one".to_string() } else { side(x, &d.all[main], main + 1) };
+        format!("display {}, {place} ({w}x{h})", i + 1)
+    }).collect();
+    let number = |id: &str| d.number(id).map_or(String::new(), |n| n.to_string());
+    let mut said = py::format(DISPLAYS_TEXT, &[("count", &d.all.len().to_string()), ("list", &list.join("; ")),
+                                              ("shown", &number(&d.shown))]);
+    if let Some(front) = d.number(&d.front) {
+        said += &format!(" {}", FRONT_TEXT.replace("{front}", &front.to_string()));
+    }
+    said
 }
 
 /// With the microphone always on, some of what is heard is not for the assistant.
@@ -939,17 +1152,31 @@ pub fn stays_quiet<S: AsRef<str>>(names: &[S]) -> bool {
 pub fn as_action(steps: Vec<Step>, words: &str) -> Decision {
     let label: String = if words.is_empty() { String::new() } else {
         lines(words).last().copied().unwrap_or("").trim().chars().take(80).collect() };
-    let act = |s: Step| Decision { kind: "act".into(), step: Some(s), ..Decision::default() };
     if steps.is_empty() {
-        let args = Json::from_iter([("seconds".to_string(), json!(0.0))]);
-        let words = if label.is_empty() { step_words("wait", &args) } else { label };
-        return act(Step { kind: "wait".into(), args, label: words, ..Step::default() });
+        return next_picture(if label.is_empty() { step_words("wait", &no_wait()) } else { label });
     }
     let step = if steps.len() == 1 { steps.into_iter().next().unwrap() } else {
         let all: Vec<Value> = steps.iter().map(|s| json!({"kind": s.kind, "args": s.args})).collect();
         Step { kind: "seq".into(), args: Json::from_iter([("steps".to_string(), Value::Array(all))]), ..Step::default() }
     };
-    act(named(step, &label))
+    Decision { kind: "act".into(), step: Some(named(step, &label)), ..Decision::default() }
+}
+
+/// A reply none of whose calls could run: the next picture, as for a reply whose calls change nothing, its step said as
+/// what it is (sent_back_line); the next request tells the model why each call did not run.
+pub fn sent_back() -> Decision {
+    next_picture(sent_back_line())
+}
+
+/// The arguments of a wait of no time.
+fn no_wait() -> Json {
+    Json::from_iter([("seconds".to_string(), json!(0.0))])
+}
+
+/// A wait of no time, `label` the step's words: the screen is looked at again and the model asked from it.
+fn next_picture(label: String) -> Decision {
+    Decision { kind: "act".into(), step: Some(Step { kind: "wait".into(), args: no_wait(), label, ..Step::default() }),
+               ..Decision::default() }
 }
 
 /// The first text in a hosted model's reply (Claude's blocks, the Responses API's items, a chat message).
@@ -989,10 +1216,17 @@ pub fn spend_of(model: &str, calls: &[Call], ledger: &kalino_models::spend::Ledg
         .unwrap_or_default()
 }
 
-pub fn own_tools(machine: &Machine, spoken: bool) -> Vec<Tool> {
+/// The calls of our own a request offers; `displays`: how many the latest screenshot's reading lists (0: as at start).
+pub fn own_tools(machine: &Machine, spoken: bool, displays: usize) -> Vec<Tool> {
     let mut out = Vec::new();
     if machine.apps {
         out.push(open_app_tool());
+    }
+    if (if displays > 0 { displays } else { machine.displays }) > 1 {
+        out.push(switch_display_tool());
+    }
+    if machine.island {
+        out.push(move_island_tool());
     }
     if spoken {
         out.push(stay_quiet_tool());
@@ -1200,6 +1434,51 @@ pub fn typed_into(text: &str, n: Option<i64>) -> Vec<Step> {
     match n {
         Some(n) => vec![click_on(Some(n), "left", 1), typing],
         None => vec![typing],
+    }
+}
+
+/// The tallest a control a click is named after may be, as a share of the screen's height. What is taller (a pane, a
+/// list, a page, a text area, a canvas) holds what is clicked: a click named after it is checked against nothing that
+/// says where it lands, and goes without the screen coming to rest first (a file manager's folder view on Linux,
+/// 12-28, whose icons the agent does not read).
+pub const CONTROL_TALLEST: f64 = 0.1;
+
+/// The controls of the screenshot a reply was asked with that say what they are (a label), each with its frame on the
+/// screen, no taller than CONTROL_TALLEST of it; and how a point of the screenshot as sent is one of the screen's (sx,
+/// sy, width, height, as point_at takes them). A reading cut short has them too: the agents cut the deepest controls,
+/// and a click named after what holds one that was not read is held back as aimed at another control (judge's
+/// other_than), which costs a request as turning it away for its name did.
+#[derive(Clone, Debug, Default)]
+pub struct Labels {
+    shown: Vec<(Rect, String)>,
+    scale: (f64, f64, f64, f64),
+}
+
+impl Labels {
+    pub fn of(obs: &Observation, scale: (f64, f64, f64, f64)) -> Labels {
+        let tallest = obs.screen.height.f() * CONTROL_TALLEST;
+        let shown = listable(obs).filter(|e| !e.label.trim().is_empty())
+            .filter_map(|e| e.frame.filter(|f| f.h.f() <= tallest).map(|f| (f, e.label.trim().to_string()))).collect();
+        Labels { shown, scale }
+    }
+
+    /// How a point of the screenshot as sent is one of the screen's.
+    pub fn scale(&self) -> (f64, f64, f64, f64) {
+        self.scale
+    }
+
+    /// The label of the smallest control whose frame holds a point of the screenshot, as a reply gives its x and y
+    /// (the first read of two as small); None where none does, or the point is not two numbers.
+    pub fn at(&self, x: Option<&Value>, y: Option<&Value>) -> Option<&str> {
+        if ![x, y].iter().all(|v| number(*v, f64::NAN).is_finite()) {
+            return None;
+        }
+        let (sx, sy, width, height) = self.scale;
+        let p = point_at(x, y, sx, sy, width, height).ok()?;
+        let (px, py) = (p["x"].as_f64()?, p["y"].as_f64()?);
+        let area = |f: &Rect| f.w.f() * f.h.f();
+        self.shown.iter().filter(|(f, _)| f.contains(px, py)).min_by(|a, b| area(&a.0).total_cmp(&area(&b.0)))
+            .map(|(_, label)| label.as_str())
     }
 }
 

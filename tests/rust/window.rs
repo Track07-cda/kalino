@@ -17,9 +17,18 @@ fn the_layouts_are_the_ones_the_page_asks_for() {
     let schema: Value = serde_json::from_str(&std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/schema.json")).unwrap()).unwrap();
     let asked = &schema["$defs"]["layout"]["properties"]["as"]["enum"];
-    assert_eq!(asked, &json!([Layout::Panel.name(), Layout::Window.name()]), "protocol/schema.json, layout");
+    assert_eq!(asked, &json!([Layout::Panel.name(), Layout::Window.name(), TUCKED]), "protocol/schema.json, layout");
     assert_eq!((Layout::named("panel"), Layout::named("window"), Layout::named("big")),
                (Some(Layout::Panel), Some(Layout::Window), None));
+}
+
+#[test]
+fn the_window_shows_in_pictures_only_where_asked() {
+    assert!(!in_pictures(None));
+    assert!(!in_pictures(Some("")));
+    assert!(!in_pictures(Some("0")));
+    assert!(in_pictures(Some("1")));
+    assert!(in_pictures(Some("yes")));
 }
 
 #[test]
@@ -36,7 +45,7 @@ fn the_menu_says_how_things_stand_and_each_item_has_its_id() {
     let s = MenuState::new(false, true, true, "", "");
     let items = menu(&s, false);
     let ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
-    assert_eq!(ids, [item::SETTINGS, item::LISTEN, item::ALWAYS, item::STOP, item::SHOW, item::UPDATE, item::QUIT]);
+    assert_eq!(ids, [item::SETTINGS, item::ALWAYS, item::STOP, item::SHOW, item::UPDATE, item::QUIT]);
     assert_eq!(items[0]["label"], "Settings…");
     assert_eq!(items[1]["label"], json!(s.line()), "the line to read, with no id");
     assert_eq!(items.iter().filter(|i| i["separator"] == json!(true)).count(), 3, "between the groups");
@@ -44,6 +53,10 @@ fn the_menu_says_how_things_stand_and_each_item_has_its_id() {
     assert_eq!(named(item::ALWAYS, false)["checked"], json!(true));
     assert_eq!(named(item::SHOW, false)["label"], "Show window");
     assert_eq!(named(item::SHOW, true)["label"], "Hide window");
+    assert_eq!(named(item::UPDATE, false)["label"], "Check for updates");
+    let newer = MenuState { newer: "0.3.0".into(), ..s.clone() };
+    let update = menu(&newer, false).into_iter().find(|i| i["id"] == json!(item::UPDATE)).unwrap();
+    assert_eq!(update["label"], "Update to 0.3.0", "the later version the core names");
 }
 
 #[test]
@@ -54,7 +67,30 @@ fn the_setup_carries_the_page_and_the_icon() {
                (Some("/opt/kalino/ui"), Some("panel"), Some(false)));
     assert_eq!(unhex(s["icon"]["rgba"].as_str().unwrap()), Some(icon.to_vec()));
     assert_eq!((unhex("0g"), unhex("abc")), (None, None));
-    assert_eq!((eval("x()")["eval"].as_str(), show(Layout::Window)["show"].as_str()), (Some("x()"), Some("window")));
+    assert_eq!((eval("x()")["eval"].as_str(), show(Layout::Window, true)["show"].as_str()), (Some("x()"), Some("window")));
+    assert_eq!((show(Layout::Panel, true)["quiet"].as_bool(), show(Layout::Panel, false)["quiet"].as_bool()),
+               (Some(true), Some(false)));
+}
+
+/// The Windows agent's icon file (client/win/kalino-mark.ico, which the Start menu's Kalino shows) is the window's icon
+/// as ico() makes it; KALINO_WRITE_ICON=1 writes it anew there after the mark has changed.
+#[test]
+fn the_start_menus_icon_is_the_windows_own() {
+    let made = ico();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client/win/kalino-mark.ico");
+    if std::env::var_os("KALINO_WRITE_ICON").is_some() {
+        std::fs::write(&file, &made).unwrap();
+    }
+    let n = |at: usize| u32::from_le_bytes(made[at..at + 4].try_into().unwrap()) as usize;
+    let last = 6 + 16 * (ICO_SIZES.len() - 1);
+    assert_eq!((&made[..6], made.len()), (&[0, 0, 1, 0, ICO_SIZES.len() as u8, 0][..], n(last + 12) + n(last + 8)),
+               "five images, the last ending the file");
+    let first = n(18);                                          // the 16 pixel image: its header, then BGRA bottom up
+    assert_eq!((n(first + 4), n(first + 8)), (16, 32));
+    let teal = made[first + 40..first + 40 + 16 * 16 * 4].chunks_exact(4).find(|p| p[3] == 255).unwrap();
+    assert_eq!(&teal[..3], &[0x93, 0x9d, 0x20], "Kalino's teal, as the window's icon has it");
+    assert!(std::fs::read(&file).is_ok_and(|kept| kept == made),
+            "client/win/kalino-mark.ico is not the window's icon: KALINO_WRITE_ICON=1 cargo test -p kalino-agent-core");
 }
 
 #[test]

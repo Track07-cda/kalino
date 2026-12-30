@@ -54,6 +54,11 @@ pub trait Client: Send + Sync {
     fn pieces(&self) -> bool {
         false
     }
+    /// Fast mode asked for (`on`) or not from the next request on, where it has one (the ChatGPT plan's); whether it
+    /// asks in it now. One with no fast mode never does.
+    fn set_fast(&self, _on: bool) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

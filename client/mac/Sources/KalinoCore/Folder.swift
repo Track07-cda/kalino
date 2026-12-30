@@ -1,10 +1,10 @@
 import Foundation
 
 /// Kalino's folder on this Mac, where Kalino keeps its own files (the core's settings, keys and runs, the agent's
-/// token, what this Mac keeps of Kalino.app, and the versions an installer put there unless the user chose another
-/// folder for them): the folder KALINO_HOME names, when it is set and not empty, else .kalino in the user's home. The
-/// core's rule is the one definition (crates/wire/src/folder.rs, kalino_for); Swift cannot read it, and this is its
-/// copy, the only one Swift has.
+/// token, what this Mac keeps of Kalino.app, and the versions an installer put there, in versions/, unless the user
+/// chose another folder for them): the folder KALINO_HOME names, when it is set and not empty, else .kalino in the
+/// user's home. The core's rule is the one definition (crates/wire/src/folder.rs, kalino_for); Swift cannot read it,
+/// and this is its copy, the only one Swift has.
 public enum Folder {
     /// The variable that names Kalino's folder (VARIABLE).
     public static let variable = "KALINO_HOME"

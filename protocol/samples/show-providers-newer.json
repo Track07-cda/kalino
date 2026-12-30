@@ -1,0 +1,230 @@
+{
+ "providers": {
+  "use": "deepseek",
+  "name": "DeepSeek deepseek-flash",
+  "note": "Switched to DeepSeek deepseek-flash",
+  "tone": "ok",
+  "account": {
+   "signed_in": false,
+   "email": "",
+   "waiting": false
+  },
+  "models": [
+   {
+    "provider": "deepseek",
+    "title": "DeepSeek",
+    "model": "deepseek-flash",
+    "on": true
+   },
+   {
+    "provider": "server",
+    "title": "Your own server",
+    "model": "qwen4-35b",
+    "on": false
+   },
+   {
+    "provider": "server",
+    "title": "Your own server",
+    "model": "qwen4-9b",
+    "on": false
+   }
+  ],
+  "groups": [
+   {
+    "title": "ChatGPT account",
+    "providers": [
+     {
+      "id": "chatgpt",
+      "title": "ChatGPT plan",
+      "detail": "Not signed in",
+      "ready": false,
+      "needs": [
+       "login",
+       "model"
+      ],
+      "login": "Sign in with ChatGPT…",
+      "fields": [
+       {
+        "name": "model",
+        "title": "Model",
+        "missing": true,
+        "value": ""
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "title": "API",
+    "providers": [
+     {
+      "id": "claude",
+      "title": "Claude",
+      "detail": "still to fill in: API key",
+      "ready": false,
+      "needs": [
+       "key"
+      ],
+      "fields": [
+       {
+        "name": "key",
+        "title": "API key",
+        "missing": true,
+        "secret": true,
+        "set": false
+       },
+       {
+        "name": "model",
+        "title": "Model",
+        "missing": false,
+        "value": "claude-haiku-5-5"
+       },
+       {
+        "name": "cap",
+        "title": "Spending cap (USD)",
+        "missing": false,
+        "value": "5"
+       }
+      ]
+     },
+     {
+      "id": "deepseek",
+      "title": "DeepSeek",
+      "detail": "",
+      "ready": true,
+      "needs": [],
+      "fields": [
+       {
+        "name": "key",
+        "title": "API key",
+        "missing": false,
+        "secret": true,
+        "set": true
+       },
+       {
+        "name": "model",
+        "title": "Model",
+        "missing": false,
+        "value": "deepseek-flash"
+       },
+       {
+        "name": "cap",
+        "title": "Spending cap (USD)",
+        "missing": false,
+        "value": "5"
+       }
+      ]
+     },
+     {
+      "id": "gemini",
+      "title": "Gemini",
+      "detail": "still to fill in: API key",
+      "ready": false,
+      "needs": [
+       "key"
+      ],
+      "fields": [
+       {
+        "name": "key",
+        "title": "API key",
+        "missing": true,
+        "secret": true,
+        "set": false
+       },
+       {
+        "name": "model",
+        "title": "Model",
+        "missing": false,
+        "value": "gemini-3.8-flash"
+       },
+       {
+        "name": "cap",
+        "title": "Spending cap (USD)",
+        "missing": false,
+        "value": "5"
+       }
+      ]
+     },
+     {
+      "id": "openai",
+      "title": "OpenAI",
+      "detail": "still to fill in: API key, Model",
+      "ready": false,
+      "needs": [
+       "key",
+       "model"
+      ],
+      "fields": [
+       {
+        "name": "key",
+        "title": "API key",
+        "missing": true,
+        "secret": true,
+        "set": false
+       },
+       {
+        "name": "model",
+        "title": "Model",
+        "missing": true,
+        "value": ""
+       },
+       {
+        "name": "cap",
+        "title": "Spending cap (USD)",
+        "missing": false,
+        "value": "5"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "title": "Self-hosted",
+    "providers": [
+     {
+      "id": "server",
+      "title": "Your own server",
+      "detail": "still to fill in: Model",
+      "ready": false,
+      "needs": [
+       "model"
+      ],
+      "fields": [
+       {
+        "name": "url",
+        "title": "Address",
+        "missing": false,
+        "value": "http://192.168.1.20:8000/v1"
+       },
+       {
+        "name": "key",
+        "title": "Key",
+        "missing": false,
+        "secret": true,
+        "set": false
+       },
+       {
+        "name": "model",
+        "title": "Model",
+        "missing": true,
+        "value": "",
+        "choices": [
+         "qwen4-35b",
+         "qwen4-9b"
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "title": "Other APIs",
+    "providers": []
+   }
+  ],
+  "update": {
+   "version": "0.3.0",
+   "busy": false
+  }
+ }
+}

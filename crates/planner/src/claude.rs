@@ -8,7 +8,9 @@
 //! as key_down, wait, key_up. The rest is every hosted planner's (hosted).
 
 use crate::brief::{click_of, click_on, closer, control_of, identity, shortcuts_said, int_of, number, open_app,
-                   open_app_tool, own_tools, point_at, stay_quiet_tool, typed_into, wait_seconds, waited, Failed,
+                   move_island, move_island_tool, open_app_tool, own_tools, point_at, stay_quiet_tool, switch_display,
+                   switch_display_tool, typed_into,
+                   wait_seconds, waited, Failed,
                    Machine, ALONGSIDE_TEXT, BATCH_TEXT, LOOK_FIRST, NOTHING_THERE, ROLE_TEXT, SPEECH_TEXT, UNTIL_TEXT,
                    WATCH_TEXT};
 use crate::hosted::{decided, Context, Format, ToolCall};
@@ -31,7 +33,7 @@ const MOVES: [&str; 10] = ["left_click_drag", "mouse_move", "left_mouse_down", "
 /// Whether this planner runs a call of this name.
 pub fn member(name: &str) -> bool {
     click_of(name).is_some() || MOVES.contains(&name) || name == open_app_tool().name || name == stay_quiet_tool().name
-        || name == CONTROL
+        || name == CONTROL || name == switch_display_tool().name || name == move_island_tool().name
 }
 
 /// What the control call does, by its action.
@@ -162,6 +164,8 @@ fn steps(name: &str, inp: &Json, sx: f64, sy: f64, width: f64, height: f64) -> R
         }
         "wait" => vec![step("wait", Json::from_iter([("seconds".to_string(), json!(wait_seconds(inp.get("duration"))))]))],
         _ if name == open_app_tool().name => open_app(inp).into_iter().collect(),
+        _ if name == switch_display_tool().name => switch_display(inp).into_iter().collect(),
+        _ if name == move_island_tool().name => move_island(inp).into_iter().collect(),
         _ if name == CONTROL => {
             let n = control_of(inp);
             match text("action", "").as_str() {
@@ -220,7 +224,7 @@ impl Format for Claude {
 
     fn request(&self, c: &Context, conversation: Vec<Value>) -> Asked {
         let mut tools = tools_base();
-        tools.extend(own_tools(&c.s.machine, c.s.spoken).into_iter().map(|t| {
+        tools.extend(own_tools(&c.s.machine, c.s.spoken, c.displays).into_iter().map(|t| {
             let required: Vec<String> = t.args.as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default();
             json!({"name": t.name, "description": t.text, "input_schema": {"type": "object", "properties": t.args,
                                                                               "required": required}})
@@ -233,7 +237,7 @@ impl Format for Claude {
         a.insert("messages".into(), Value::Array(conversation));
         a.insert("tools".into(), Value::Array(tools));
         a.insert("thinking".into(), thinking_for(c.model, &c.s.think));
-        a.insert("effort".into(), json!(c.s.effort));
+        a.insert("effort".into(), json!(c.effort));
         a
     }
 

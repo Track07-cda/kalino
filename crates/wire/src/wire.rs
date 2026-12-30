@@ -123,6 +123,10 @@ pub fn key_name(mac: bool, code: u16) -> std::borrow::Cow<'static, str> {
             0x5B => "Left Win",
             0x5D => "Menu key",
             0x70..=0x87 => return format!("F{}", code - 0x6F).into(),
+            0x11 => "Ctrl",
+            0x12 => "Alt",
+            0x10 => "Shift",
+            0x30..=0x39 | 0x41..=0x5A => return char::from(code as u8).to_string().into(),
             _ => "Key code {code}",
         }
     };

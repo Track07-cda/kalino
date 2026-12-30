@@ -28,7 +28,7 @@
   },
   {
    "name": "listen_key",
-   "title": "Shortcut",
+   "title": "Listening shortcut",
    "group": "voice",
    "kind": "keys",
    "value": [
@@ -91,6 +91,14 @@
     "30",
     "50"
    ]
+  },
+  {
+   "name": "check_updates",
+   "title": "Check for updates automatically",
+   "group": "general",
+   "kind": "switch",
+   "value": true,
+   "default": true
   }
  ],
  "language": "en"

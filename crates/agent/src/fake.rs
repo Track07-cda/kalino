@@ -1,10 +1,13 @@
 //! A stand-in desktop for tests and for `kalino-agent --fake`, the same as the Mac agent's FakeDesktop: a 640 by
 //! 400 screen that answers actions the way an app would, a little later and in two redraws (a click draws a square
-//! where it landed, typing draws a line of text, a key draws a mark in the corner), two windows, and a microphone
-//! playing a tone. The core's client (crates/desktop/src/agent.rs) is tested against it.
+//! where it landed, typing a line of text echoed at once, a key a mark in the corner), two windows, and a microphone
+//! playing a tone. The core's client (crates/desktop/src/agent.rs) is tested against it. It is one display, its screen;
+//! a test may give it more (displays), each shown as a plain grey picture of its own, and move its windows onto one
+//! (shift).
 
 use crate::action::Action;
 use crate::desktop::Desktop;
+use crate::display::Display;
 use crate::frame::{shrink, Frame, Region};
 use crate::keys;
 use crate::picture::{png, Format};
@@ -34,6 +37,15 @@ pub struct FakeDesktop {
     pub opened: Mutex<Vec<String>>,     // the pages open() was asked to open
     pub grabs: AtomicUsize,             // how many times the screen was read
     pub lists: bool,                    // whether it reads a list of controls (an older agent reads none)
+    pub displays: Mutex<Vec<Display>>,  // the first is the screen
+    pub shift: Mutex<(i64, i64)>,       // how far its windows are from where they start
+    pub pointer: Mutex<Option<(f64, f64)>>,
+    pub performed: Mutex<Vec<Action>>,  // the actions it ran, as the agent gave them
+}
+
+/// The stand-in's one display: its screen, at the desktop's top left.
+pub fn screen_display() -> Display {
+    Display::plain("1", 0.0, 0.0, WIDTH as f64, HEIGHT as f64, true)
 }
 
 impl FakeDesktop {
@@ -41,7 +53,8 @@ impl FakeDesktop {
         FakeDesktop { redraws: Arc::new(Redraws::new()),
                       screen: Arc::new(Mutex::new(Screen { pixels: vec![40; WIDTH * HEIGHT * 4], focused: 1, caret: 0 })),
                       delay: 0.03, shown: Mutex::new(Vec::new()), opened: Mutex::new(Vec::new()),
-                      grabs: AtomicUsize::new(0), lists: true }
+                      grabs: AtomicUsize::new(0), lists: true, displays: Mutex::new(vec![screen_display()]),
+                      shift: Mutex::new((0, 0)), pointer: Mutex::new(None), performed: Mutex::new(Vec::new()) }
     }
 
     /// Something on the screen that moves on its own (a video, a blinking caret): a small square at the top right
@@ -62,22 +75,29 @@ impl FakeDesktop {
         self.redraws.note(Region::at(x, y, 16, 16).as_slice());
     }
 
-    /// A box of one grey drawn by "the app" after `delay` and again a moment later, each a redraw.
-    fn draw(&self, x: i64, y: i64, w: i64, h: i64, grey: u8) {
+    /// A box of one grey drawn by "the app" after `delay` and again a moment later, each a redraw; `echoed` (typed
+    /// text) at once and again `delay` later.
+    fn draw(&self, x: i64, y: i64, w: i64, h: i64, grey: u8, echoed: bool) {
         let (screen, redraws, delay) = (self.screen.clone(), self.redraws.clone(), self.delay);
-        std::thread::spawn(move || {
-            for _ in 0..2 {
-                std::thread::sleep(Duration::from_secs_f64(delay));
-                {
-                    let mut s = screen.lock().unwrap();
-                    for row in y.max(0)..y.saturating_add(h).min(HEIGHT as i64) {
-                        for col in x.max(0)..x.saturating_add(w).min(WIDTH as i64) {
-                            let i = (row as usize * WIDTH + col as usize) * 4;
-                            s.pixels[i..i + 4].copy_from_slice(&[grey, grey, grey, 255]);
-                        }
+        let paint = move || {
+            {
+                let mut s = screen.lock().unwrap();
+                for row in y.max(0)..y.saturating_add(h).min(HEIGHT as i64) {
+                    for col in x.max(0)..x.saturating_add(w).min(WIDTH as i64) {
+                        let i = (row as usize * WIDTH + col as usize) * 4;
+                        s.pixels[i..i + 4].copy_from_slice(&[grey, grey, grey, 255]);
                     }
                 }
-                redraws.note(Region::at(x, y, w, h).as_slice());
+            }
+            redraws.note(Region::at(x, y, w, h).as_slice());
+        };
+        if echoed {
+            paint();                    // at once: a thread let run late would miss the look
+        }
+        std::thread::spawn(move || {
+            for _ in 0..if echoed { 1 } else { 2 } {
+                std::thread::sleep(Duration::from_secs_f64(delay));
+                paint();
             }
         });
     }
@@ -88,21 +108,34 @@ impl Desktop for FakeDesktop {
         Some(self.redraws.clone())
     }
 
-    fn grab(&self) -> Result<Frame, Error> {
+    fn displays(&self) -> Vec<Display> {
+        self.displays.lock().unwrap().clone()
+    }
+
+    fn pointer(&self) -> Option<(f64, f64)> {
+        *self.pointer.lock().unwrap()
+    }
+
+    fn grab(&self, on: &Display) -> Result<Frame, Error> {
         self.grabs.fetch_add(1, Ordering::SeqCst);
-        Frame::new(WIDTH, HEIGHT, self.screen.lock().unwrap().pixels.clone()).map_err(Error::Unable)
+        if self.displays.lock().unwrap().first().map_or(true, |d| d.id == on.id) {
+            return Frame::new(WIDTH, HEIGHT, self.screen.lock().unwrap().pixels.clone()).map_err(Error::Unable);
+        }
+        let (w, h) = on.pixels();
+        Frame::new(w, h, vec![90; w * h * 4]).map_err(Error::Unable)
     }
 
     fn perform(&self, a: &Action) -> Result<(), Error> {
+        self.performed.lock().unwrap().push(a.clone());
         if !a.target.is_empty() && a.target != LISTED && matches!(a.kind.as_str(), "click" | "type" | "press" | "select"
                                                                                   | "set_value") {
             return stale(&a.target);        // a ref no reading of the list gave
         }
         match a.kind.as_str() {
-            "click" if a.target == LISTED => self.draw(300, 200, 40, 20, 250),
+            "click" if a.target == LISTED => self.draw(300, 200, 40, 20, 250, false),
             "click" => {
                 if let Some((x, y)) = a.point() {
-                    self.draw((x as i64).saturating_sub(24), (y as i64).saturating_sub(24), 48, 48, 250);
+                    self.draw((x as i64).saturating_sub(24), (y as i64).saturating_sub(24), 48, 48, 250, false);
                 }
             }
             "type" => {
@@ -113,30 +146,31 @@ impl Desktop for FakeDesktop {
                     s.caret += n as usize;
                     c
                 };
-                self.draw(20 + caret * 8, 300, n * 8, 16, 200);
+                self.draw(20 + caret * 8, 300, n * 8, 16, 200, true);
             }
             "keys" => {
                 if keys::combo(&a.string("combo").unwrap_or_default()).1 != ["escape"] {
-                    self.draw(WIDTH as i64 - 48, 0, 48, 48, 120);
+                    self.draw(WIDTH as i64 - 48, 0, 48, 48, 120, false);
                 }
             }
-            "scroll" => self.draw(100, 100, 200, 100, 90),
+            "scroll" => self.draw(100, 100, 200, 100, 90, false),
             "activate_app" => {
                 let app = a.string("app").unwrap_or_default();
                 let Some(i) = ["Finder", "Preview"].iter().position(|&n| n == app) else {
                     return unable(format!("no app named {app}"));
                 };
                 self.screen.lock().unwrap().focused = i + 1;
-                self.draw(0, 0, WIDTH as i64, 20, 60 + i as u8 * 40);
+                self.draw(0, 0, WIDTH as i64, 20, 60 + i as u8 * 40, false);
             }
-            "press" | "select" | "set_value" => self.draw(300, 200, 40, 40, 180),
+            "press" | "select" | "set_value" => self.draw(300, 200, 40, 40, 180, false),
             _ => {}                     // move, drag, mouse and key down or up: nothing to see
         }
         Ok(())
     }
 
-    fn composed(&self, frame: &Frame, width: usize) -> Result<Frame, Error> {
-        Ok(shrink(frame, width))
+    fn composed(&self, frame: &Frame, on: &Display, width: usize) -> Result<Frame, Error> {
+        let logical = (on.size().0 as usize).max(1);
+        Ok(shrink(frame, if width > 0 && width < logical { width } else { logical }))
     }
 
     fn encode(&self, picture: &Frame, _format: Format) -> Result<Vec<u8>, Error> {
@@ -145,8 +179,9 @@ impl Desktop for FakeDesktop {
 
     fn windows(&self) -> Vec<Value> {
         let f = self.screen.lock().unwrap().focused;
-        let all = [json!({"id": "0x00000001", "app": "Finder", "title": "Downloads", "x": 20, "y": 40, "w": 400, "h": 300, "pid": 101}),
-                   json!({"id": "0x00000002", "app": "Preview", "title": "a.pdf", "x": 200, "y": 60, "w": 400, "h": 300, "pid": 102})];
+        let (dx, dy) = *self.shift.lock().unwrap();
+        let all = [json!({"id": "0x00000001", "app": "Finder", "title": "Downloads", "x": 20 + dx, "y": 40 + dy, "w": 400, "h": 300, "pid": 101}),
+                   json!({"id": "0x00000002", "app": "Preview", "title": "a.pdf", "x": 200 + dx, "y": 60 + dy, "w": 400, "h": 300, "pid": 102})];
         let id = format!("0x{f:08x}");
         let (mut front, back): (Vec<Value>, Vec<Value>) = all.into_iter().partition(|w| w["id"] == id.as_str());
         front.extend(back);
@@ -167,10 +202,6 @@ impl Desktop for FakeDesktop {
                      "selected": false, "frame": {"x": 300, "y": 200, "w": 40, "h": 20}})], false)
     }
 
-    fn screen(&self) -> (f64, f64, f64) {
-        (WIDTH as f64, HEIGHT as f64, 1.0)
-    }
-
     fn health(&self) -> Json {
         match json!({"fake": true, "permissions": {"screen": true, "accessibility": true, "input": true, "microphone": true},
                      "missing": []}) {
@@ -179,7 +210,7 @@ impl Desktop for FakeDesktop {
         }
     }
 
-    fn show(&self, what: &Json) {
+    fn show(&self, what: &Json, _on: &Display) {
         self.shown.lock().unwrap().push(what.clone());
     }
 

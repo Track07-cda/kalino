@@ -153,3 +153,31 @@ pub fn sounds(text: &str) -> usize {
 pub fn letters(text: &str) -> String {
     text.to_lowercase().chars().filter(|c| c.is_letter() || c.is_number()).collect()
 }
+
+/// How many times over the text is one hotword and nothing else, punctuation aside; 0 when it says anything else.
+pub fn hotword_repeats(text: &str, words: &[String]) -> usize {
+    let t = letters(text);
+    words.iter().map(|w| letters(w)).filter(|w| !w.is_empty() && !t.is_empty() && t.len() % w.len() == 0)
+        .find(|w| t == w.repeat(t.len() / w.len())).map_or(0, |w| t.len() / w.len())
+}
+
+/// Seconds of speech under which one hotword alone is taken for noise.
+pub const NOISE: f64 = 1.0;
+
+/// Whether a final is noise: a recognizer given hotwords says them on noise (Qwen3-ASR 1.7B: "下载" on a click,
+/// "下载下载" as keys are typed): one hotword alone on a short sound, or one hotword over and over.
+pub fn noise(text: &str, words: &[String], seconds: f64) -> bool {
+    match hotword_repeats(text, words) {
+        0 => false,
+        1 => seconds < NOISE,
+        _ => true,
+    }
+}
+
+/// The context a session's start gives the recognizer: its own, else one naming its hotwords.
+pub fn start_context(start: &Value) -> String {
+    match start["context"].as_str() {
+        Some(c) if !c.is_empty() => c.to_string(),
+        _ => context(start["hotwords"].as_array().into_iter().flatten().filter_map(Value::as_str)),
+    }
+}

@@ -1,0 +1,113 @@
+# Kalino on an Intel Mac, on GitHub's Intel Mac (macos-15-intel): the core's Rust tests, the Swift tests where the
+# checkout has them, the programs built for x86_64 as the Intel Mac's packages carry them, the agent started on its
+# stand-in desktop, and speech heard through ONNX Runtime 1.23.2 (the library those packages carry: PyPI's last for an
+# Intel Mac). Started by a push to intel-mac or by hand (gh workflow run mac-intel); a private repository pays for it.
+name: mac-intel
+on:
+  push:
+    branches: [intel-mac]
+  workflow_dispatch:
+env:
+  ORT_WHEEL: onnxruntime-1.23.2-cp312-cp312-macosx_13_0_x86_64.whl
+  ORT_LIBRARY: 41e7960eccef34f60ca21d091d37bc97d0e70a0b4ce902babf5f795a76e1af74     # the library's SHA-256
+  MACOSX_DEPLOYMENT_TARGET: "15.0"
+  TARGET: x86_64-apple-darwin
+  DBUS_SESSION_BUS_ADDRESS: unix:path=/nonexistent
+  KALINO_LANG: en                         # the tests' words are English ones, whatever the machine speaks
+  # Timing windows the runner cannot keep (its sleeps run 10 to 70 ms long); Linux and Apple Silicon run them.
+  SKIP_RUST: >-
+    live::streamed::a_click_whose_point_reads_otherwise_than_as_the_batch_began_waits_until_it_holds_still
+    live::streamed::a_streamed_reply_has_its_first_action_dispatched_before_the_reply_is_whole
+    live::streamed::clicks_whose_names_say_nothing_of_the_keys_wait_only_until_the_step_before_has_shown
+    live::tests::the_agent_reads_no_screen_once_the_run_waits_for_the_user
+    live_sessions::tests::every_typed_session_goes_through_this_runtime_as_through_pythons
+    live_sessions::tests::every_session_goes_as_before_with_streaming_and_blind_pacing_on
+  SKIP_SWIFT: RestTests|controlsThatTakeTooLongHoldUpNoAnswerAndNoSecondReadingBegins
+jobs:
+  intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          echo "KALINO_HOME=$RUNNER_TEMP/kalino" >> "$GITHUB_ENV"         # Kalino's folder for the tests and runs
+          uname -m && sw_vers && sysctl -n machdep.cpu.brand_string
+          sysctl hw.optional.avx2_0 hw.optional.avx512f || true        # which kernels ONNX Runtime picks
+          rustup update --no-self-update stable && rustup default stable
+          rustc --version && swift --version
+      - name: ONNX Runtime
+        run: |
+          python3 -m pip download --quiet --no-deps --only-binary=:all: --platform macosx_13_0_x86_64 \
+            --python-version 3.12 --dest "$RUNNER_TEMP/wheel" "onnxruntime==$(echo "$ORT_WHEEL" | cut -d- -f2)"
+          test -f "$RUNNER_TEMP/wheel/$ORT_WHEEL"
+          unzip -q -j "$RUNNER_TEMP/wheel/$ORT_WHEEL" 'onnxruntime/capi/libonnxruntime.*.dylib' -d "$RUNNER_TEMP/ort"
+          mv "$RUNNER_TEMP"/ort/libonnxruntime.*.dylib "$RUNNER_TEMP/ort/libonnxruntime.dylib"
+          echo "$ORT_LIBRARY  $RUNNER_TEMP/ort/libonnxruntime.dylib" | shasum -a 256 -c
+          echo "ORT_DYLIB_PATH=$RUNNER_TEMP/ort/libonnxruntime.dylib" >> "$GITHUB_ENV"
+      - name: Rust tests
+        working-directory: crates
+        run: |
+          skips=$(for t in $SKIP_RUST; do printf ' --skip %s' "$t"; done)
+          cargo test --locked --no-fail-fast -p kalino -p kalino-base -p kalino-desktop -p kalino-engine \
+            -p kalino-judge -p kalino-models -p kalino-planner -p kalino-voice -p kalino-wire -- $skips
+      - name: Swift tests
+        if: ${{ !cancelled() && hashFiles('tests/swift/Package.swift') != '' }}
+        working-directory: tests/swift
+        run: swift test --skip "$SKIP_SWIFT"
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: |
+          (cd crates && cargo build --release --locked --target "$TARGET" -p kalino -p kalino-voice)
+          (cd client/mac && swift build -c release --arch x86_64 -Xlinker -S)
+          agent="$(cd client/mac && swift build -c release --arch x86_64 --show-bin-path)/kalino-agent"
+          echo "AGENT=$agent" >> "$GITHUB_ENV"
+          echo "CORE=$PWD/crates/target/$TARGET/release/kalino" >> "$GITHUB_ENV"
+          echo "HEAR=$PWD/crates/target/$TARGET/release/kalino-hear" >> "$GITHUB_ENV"
+          for f in "$agent" "crates/target/$TARGET/release/kalino"; do
+            lipo -archs "$f" && otool -l "$f" | grep -A3 LC_BUILD_VERSION | grep minos
+          done
+      - name: Agent
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          "$AGENT" --check || true                                       # the permissions a runner has not granted
+          mkdir -p "$RUNNER_TEMP/draw" && "$AGENT" --draw "$RUNNER_TEMP/draw/kalino.png" && ls "$RUNNER_TEMP/draw"
+          "$AGENT" --fake --no-token --port 28799 > "$RUNNER_TEMP/agent.out" &
+          agent=$!
+          for i in $(seq 50); do curl -fsS http://127.0.0.1:28799/health > /dev/null && break; sleep 0.2; done
+          curl -fsS http://127.0.0.1:28799/health
+          kill "$agent"
+          cat "$RUNNER_TEMP/agent.out"
+      - name: Hearing
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          "$CORE" --version && "$HEAR" --version
+          "$CORE" hear --port 28795 > "$RUNNER_TEMP/hear.out" 2> "$RUNNER_TEMP/hear.err" &      # fetches the models
+          hear=$!
+          for i in $(seq 600); do grep -q . "$RUNNER_TEMP/hear.out" && break; kill -0 "$hear" || break; sleep 1; done
+          kill "$hear" || true
+          tail -3 "$RUNNER_TEMP/hear.err"; cat "$RUNNER_TEMP/hear.out"
+          say -o "$RUNNER_TEMP/take.wav" --file-format=WAVE --data-format=LEI16@16000 \
+            "Open the calculator and add twelve and thirty."
+          python3 -c 'import sys, wave; w = wave.open(sys.argv[1]); open(sys.argv[2], "wb").write(w.readframes(w.getnframes()))' \
+            "$RUNNER_TEMP/take.wav" "$RUNNER_TEMP/take.pcm"
+          printf '{"context": "", "takes": [{"pcm": "%s", "release": 4.0}]}\n' "$RUNNER_TEMP/take.pcm" > "$RUNNER_TEMP/takes.json"
+          "$HEAR" bench "$RUNNER_TEMP/takes.json" --finals | tee "$RUNNER_TEMP/heard.jsonl"
+          grep -qiE 'calculator|计算器' "$RUNNER_TEMP/heard.jsonl"
+      - name: Keep
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/keep"
+          for f in "$CORE" "$HEAR" "$AGENT" "$RUNNER_TEMP/draw/kalino.png" "$RUNNER_TEMP/agent.out" \
+            "$RUNNER_TEMP/hear.out" "$RUNNER_TEMP/hear.err" "$RUNNER_TEMP/heard.jsonl"; do
+            if [ -f "$f" ]; then cp "$f" "$RUNNER_TEMP/keep/"; fi
+          done
+          ls -l "$RUNNER_TEMP/keep"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kalino-macos-x86_64
+          path: ${{ runner.temp }}/keep
+          retention-days: 14

@@ -40,6 +40,9 @@ pub struct Options {
     // the hold is for a microphone that hears the user all the time; while it hears them because they asked (a tap
     // of the talk key) there is none: true unless --hold is given, which holds either way. Not one of Python's.
     pub hold_by_ear: bool,
+    // early probe with a hold: words that held still are asked about as finished (the core's pause_is_done); kalino
+    // live's --pause-is-done off asks about them as still being said, as Python's kalino did. Not one of Python's.
+    pub pause_is_done: bool,
     // the desktop
     pub desktop: String,
     pub agent: String,
@@ -51,6 +54,10 @@ pub struct Options {
     // none ("off": the agent taken for one that does not, kalino live's alone, for the bench's arm without it). Not one
     // of Python's.
     pub controls: String,
+    // the microphone asked for with what the computer plays beside it, where the agent gives that, for the ears to take
+    // it out (true, the default), or alone (false: kalino start's and live's --echo off, for a test machine whose test
+    // voice is played through the computer and would be taken out with it). Not one of Python's.
+    pub echo: bool,
     pub after: f64,
     pub settle: bool,
     pub look: bool,
@@ -119,10 +126,10 @@ impl Default for Options {
             mic: String::new(), mic_clips: Vec::new(), turns: "local".into(), jev: "http://127.0.0.1:18773".into(),
             // the developer's own, in the checkout kalino live is run from
             jev_key_file: ["runs", "planner", "jev.json"].iter().collect::<std::path::PathBuf>().display().to_string(),
-            wait_final: false, early: "probe".into(), ahead: 0, hold: 0.5, hold_by_ear: true,
+            wait_final: false, early: "probe".into(), ahead: 0, hold: 0.5, hold_by_ear: true, pause_is_done: true,
             desktop: "http://127.0.0.1:5000".into(), agent: String::new(), agent_token_file: String::new(),
             computer: String::new(), computer_token_file: places::agent_token().display().to_string(), here: false,
-            controls: "on".into(),
+            controls: "on".into(), echo: true,
             after: 0.5, settle: false, look: false, jpeg: false, picture_width: 0,
             model: String::new(), model_url: "http://127.0.0.1:18038/v1".into(), key: String::new(),
             key_file: String::new(), api_key_file: String::new(), chatgpt_store: chatgpt::store().display().to_string(),
@@ -159,6 +166,7 @@ impl Options {
         m.insert("early".into(), serde_json::json!(self.early));
         m.insert("ahead".into(), serde_json::json!(self.ahead));
         m.insert("hold".into(), serde_json::json!(self.hold));
+        m.insert("pause_is_done".into(), serde_json::json!(self.pause_is_done));
         m.insert("desktop".into(), serde_json::json!(self.desktop));
         m.insert("agent".into(), serde_json::json!(self.agent));
         m.insert("agent_token_file".into(), serde_json::json!(self.agent_token_file));
@@ -166,6 +174,7 @@ impl Options {
         m.insert("computer_token_file".into(), serde_json::json!(self.computer_token_file));
         m.insert("here".into(), serde_json::json!(self.here));
         m.insert("controls".into(), serde_json::json!(self.controls));
+        m.insert("echo".into(), serde_json::json!(self.echo));
         m.insert("after".into(), serde_json::json!(self.after));
         m.insert("settle".into(), serde_json::json!(self.settle));
         m.insert("look".into(), serde_json::json!(self.look));

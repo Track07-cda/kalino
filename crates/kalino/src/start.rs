@@ -7,8 +7,9 @@
 use crate::choose::{self, Chosen};
 use crate::menu::{self, Providers};
 use crate::prompt::{done, note, say, ticking, under_way};
-use crate::providers::{api_names, capped, defined, gaps, goes_to, in_use, keep_in_use, left_out_line, model_arg, name,
-                       no_provider_line, provider, provider_of, providers_file, saved, value, Cfg, SettingsError};
+use crate::providers::{api_names, capped, defined, gaps, goes_to, hearing_in_use, hearing_of, in_use, keep_in_use,
+                       left_out_line, model_arg, name, no_provider_line, provider, provider_of, providers_file, saved,
+                       speech_providers, value, Cfg, SettingsError, LOCAL};
 use crate::screen;
 use crate::hearing;
 use crate::session::{Begun, Engine, Options, Window};
@@ -29,7 +30,7 @@ use std::time::{Duration, Instant};
 
 /// What the user hears once Kalino was quit from its menu.
 fn quit_line() -> String {
-    tr("Kalino was quit from its menu; stopped.", &[])
+    tr("Kalino was quit from its menu.", &[])
 }
 
 /// The records of the sessions, a folder each, named by when it began: where the setting records says.
@@ -60,9 +61,9 @@ fn hold_start() -> std::io::Result<fs::File> {
 /// be held, which no other start would help.
 fn not_held(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::WouldBlock {
-        return tr("Kalino is already running, one at a time: kalino stop quits it", &[]);
+        return tr("Kalino is already running; only one can run at a time. Quit it with kalino stop", &[]);
     }
-    tr("Kalino cannot use {file} ({error}): let it write there, or set KALINO_HOME to a folder it can write.",
+    tr("Kalino cannot use {file} ({error}): allow writing there, or set KALINO_HOME to a writable folder.",
        &[("file", &start_lock().display().to_string()), ("error", &e.to_string())])
 }
 
@@ -82,24 +83,25 @@ pub fn stop_running() -> Result<bool, String> {
     if !running() {
         return Ok(false);
     }
+    let before = processes();                   // as they were while the agent still ran
     match agent_asked_to_quit() {
         // on Windows: the agent asked to quit; a core that has not ended with it in QUIT_WAIT (one still starting, or
-        // one from before 0.2.3, whose agent takes no quit) is ended outright, found as the agent's parent
+        // one from before 0.2.3, whose agent takes no quit) is ended outright, found beside the agent as it ran
         Some(agent) => {
             let until = std::time::Instant::now() + QUIT_WAIT;
             while running() && std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(100));
             }
             if running() {
-                if let Some(core) = core_of(agent) {
+                for core in cores_of(agent, &before) {
                     stop_process(core).map_err(|e| tr("Kalino could not be stopped ({why})", &[("why", &e.to_string())]))?;
                 }
             }
         }
         None => {
             let core: u32 = fs::read_to_string(start_lock()).ok().and_then(|t| t.trim().parse().ok())
-                .ok_or_else(|| tr("The Kalino running does not say which process it is (an earlier version): quit it \
-                                   from its menu", &[]))?;
+                .ok_or_else(|| tr("The running Kalino (an earlier version) does not report its process: quit it from \
+                                   its menu", &[]))?;
             stop_process(core).map_err(|e| tr("Kalino could not be stopped ({why})", &[("why", &e.to_string())]))?;
         }
     }
@@ -135,9 +137,9 @@ fn agent_asked_to_quit() -> Option<u32> {
     if cfg!(windows) { kalino_wire::signal::ask(kalino_wire::signal::QUIT, None) } else { None }
 }
 
-/// The core that started the agent `agent`: the agent's parent, where that is a kalino.exe.
+/// The processes that run: each one's id, its parent's and its program's file name.
 #[cfg(windows)]
-fn core_of(agent: u32) -> Option<u32> {
+fn processes() -> Vec<(u32, u32, String)> {
     #[repr(C)]
     struct Entry {
         size: u32,
@@ -161,7 +163,7 @@ fn core_of(agent: u32) -> Option<u32> {
     const PROCESSES: u32 = 0x2;
     let snapshot = unsafe { CreateToolhelp32Snapshot(PROCESSES, 0) };
     if snapshot == -1 {
-        return None;
+        return Vec::new();
     }
     let mut all: Vec<(u32, u32, String)> = Vec::new();
     let mut e: Entry = unsafe { std::mem::zeroed() };
@@ -173,21 +175,31 @@ fn core_of(agent: u32) -> Option<u32> {
         more = unsafe { Process32NextW(snapshot, &mut e) } != 0;
     }
     unsafe { CloseHandle(snapshot) };
-    let parent = all.iter().find(|(pid, ..)| *pid == agent).map(|(_, parent, _)| *parent)?;
-    all.iter().find(|(pid, _, exe)| *pid == parent && exe.eq_ignore_ascii_case("kalino.exe")).map(|(pid, ..)| *pid)
+    all
 }
 
 /// None elsewhere: an agent there is not asked to quit (agent_asked_to_quit).
 #[cfg(not(windows))]
-fn core_of(_agent: u32) -> Option<u32> {
-    None
+fn processes() -> Vec<(u32, u32, String)> {
+    Vec::new()
+}
+
+/// The cores of the agent `agent` among `all` (processes): the kalino.exe that started it (its parent), and the ones
+/// it started as the app the user opened (its children); never this one.
+fn cores_of(agent: u32, all: &[(u32, u32, String)]) -> Vec<u32> {
+    let core = |exe: &str| exe.eq_ignore_ascii_case("kalino.exe");
+    let parent = all.iter().find(|(pid, ..)| *pid == agent).map(|(_, parent, _)| *parent);
+    let near = |pid: u32, up: u32| Some(pid) == parent || up == agent;
+    all.iter().filter(|(pid, up, exe)| core(exe) && *pid != std::process::id() && near(*pid, *up))
+        .map(|(pid, ..)| *pid).collect()
 }
 
 /// The core `core` stopped, and what it started with it (its agent), ended outright: an agent from before 0.2.3 takes
 /// no quit (agent_asked_to_quit).
 #[cfg(windows)]
 fn stop_process(core: u32) -> std::io::Result<()> {
-    let status = std::process::Command::new("taskkill").args(["/PID", &core.to_string(), "/T", "/F"]).status()?;
+    let status = std::process::Command::new("taskkill").args(["/PID", &core.to_string(), "/T", "/F"])
+        .stdout(std::process::Stdio::null()).status()?;
     if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("taskkill {core}: {status}"))) }
 }
 
@@ -236,7 +248,7 @@ pub struct Asked {
 impl Default for Asked {
     fn default() -> Asked {
         Asked { api: String::new(), model: String::new(), model_url: String::new(), key_file: String::new(),
-                no_mic: false, threads: 4, port: 0, out: String::new(), agent: String::new(),
+                no_mic: false, threads: hearing::THREADS, port: 0, out: String::new(), agent: String::new(),
                 agent_token_file: String::new(), settled: false, session: start_session() }
     }
 }
@@ -312,13 +324,21 @@ fn among_applications() {
         .stdin(quiet()).stderr(quiet()).output()
         .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
     if made {
-        say(&tr("Kalino is among your applications: open it there", &[]));
+        say(&tr("Kalino was added to your applications; open it there", &[]));
     }
 }
+
+/// How long the terminal waits for the app it opened to be up before it says the app is open.
+const APP_UP: Duration = Duration::from_secs(30);
 
 pub fn start(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if opens_the_app(&args, std::env::consts::OS, asked.by_app()) && open_the_app() {
+        // said once the app is up, its core holding the start lock: `open` comes back as soon as the app is launched,
+        // seconds before its window shows (the first launch longer)
+        let began = Instant::now();
+        let opening = || tr("Opening Kalino", &[]);
+        under_way(&opening, &|| running() || began.elapsed() > APP_UP, began, &String::new, &Vec::new);
         say(&tr("Kalino is open in its window", &[]));
         return Ok(0);
     }
@@ -331,6 +351,9 @@ pub fn start(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
     if !trouble.is_empty() {
         say(&trouble.join("\n"));
         return Ok(2);
+    }
+    if let Some(line) = own::notice_here().filter(|_| !asked.by_app()) {
+        say(&line);
     }
     let mut held = match hold_start() {
         Ok(f) => f,
@@ -404,7 +427,7 @@ fn behind(asked: &Asked, key: &str, out: &Path, agent: Arc<own::Agent>, engine: 
           -> Result<i32, SettingsError> {
     let starting = agent.clone();
     let up = Behind::start("start-behind", move || starting.start().map_err(|why| if starting.app() {
-        tr("Kalino's agent at {url} does not answer: {error}", &[("url", &starting.url()), ("error", &why)])
+        tr("Kalino's agent at {url} is not responding: {error}", &[("url", &starting.url()), ("error", &why)])
     } else {
         why
     }));
@@ -433,6 +456,7 @@ struct Loading {
 impl Loading {
     /// Begun at once: what the cache has is loaded meanwhile; what it lacks is fetched once they are wanted.
     fn start(threads: usize) -> Loading {
+        hearing::EARS_THREADS.store(threads, Ordering::SeqCst);
         let (coming, wanted) = (Arc::new(hearing::Coming::default()), Arc::new(hearing::Wanted::default()));
         let (told, asked) = (coming.clone(), wanted.clone());
         Loading { behind: Behind::start("ears-behind", move || hearing::load(threads, &told, &asked)), coming, wanted }
@@ -451,6 +475,13 @@ impl Loading {
         self.behind.end();
     }
 
+    /// The way the user is heard is known: by an API (`turns_only`, the turns' models alone loaded), or on this
+    /// computer. What the cache has of those is loaded from now on.
+    fn pick(&self, turns_only: bool) {
+        hearing::START_LOADS.store(if turns_only { hearing::TURNS } else { hearing::WORDS }, Ordering::SeqCst);
+        self.wanted.pick(turns_only);
+    }
+
     /// Wanted: their models are fetched now where the cache lacks them, the download shown in the agent's window as it
     /// goes until the Shown given back goes.
     fn wanted(&self, agent: &Arc<own::Agent>) -> Shown {
@@ -459,12 +490,13 @@ impl Loading {
     }
 }
 
-/// The voice models fetched again where the cache lacks them, as the window asks once their download failed (retry),
-/// the download shown in the agent's window as at the start (Shown); Ok once they are all here.
-pub fn fetch_again(agent: &Arc<own::Agent>) -> Result<(), String> {
+/// The voice models fetched again where the cache lacks them (the turns' alone with `turns_only`), as the window asks
+/// once their download failed (retry) or this computer's recognition is picked (warm_local), the download shown in
+/// the agent's window as at the start (Shown); Ok once they are all here.
+pub fn fetch_again(agent: &Arc<own::Agent>, turns_only: bool) -> Result<(), String> {
     let coming = Arc::new(hearing::Coming::default());
     let _shown = Shown::start(agent.clone(), coming.clone());
-    hearing::fetch_ears(&coming)
+    hearing::fetch_ears(&coming, turns_only)
 }
 
 /// The window of the app that started kalino, read from now on (menu::read), until `over`: what is picked and set up
@@ -486,7 +518,7 @@ fn window(agent: &Arc<own::Agent>, out: &Path, over: &Arc<AtomicBool>) -> Result
     let fetching = agent.clone();
     let menu = Providers::early(menu::served(&store, Box::new(|line: &str| say(line))), &store, &chatgpt::store(),
                                 Box::new(|line: &str| say(line)))?
-        .on(Arc::new(desk)).retry(Arc::new(move || fetch_again(&fetching)));
+        .on(Arc::new(desk)).retry(Arc::new(move |turns_only| fetch_again(&fetching, turns_only)));
     let window: Window = Arc::new(Mutex::new(menu));
     menu::read(window.clone(), over.clone());
     Ok(Some(window))
@@ -543,7 +575,9 @@ impl Drop for Shown {
 /// kalino --no-mic does, until the next start; the ears loading behind are let go, nothing of their models fetched.
 /// The voice models' download is shown in the agent's window too, until the ears are there or not (Shown). Started by
 /// an app, its window is read from here on (window), and the model is the one in use once the ears are there, as the
-/// window has it by then; in a terminal it is picked before, while they load.
+/// window has it by then; in a terminal it is picked before, while they load. Once their models are all here and only
+/// loading is left, the session does not wait for them: it begins with the ears to come (hear::later), its microphone
+/// open from the start, and the user may type and speak at once.
 #[allow(clippy::too_many_arguments)]
 fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up: &Behind<()>, ears: Option<&Loading>,
               over: &Arc<AtomicBool>, engine: &dyn Engine) -> Result<i32, SettingsError> {
@@ -560,8 +594,12 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
     };
     let mut ears = ears;
     let mut shown = None;
+    let mut by_api = false;
     if let Some(loading) = ears {
         if agent.health().get("mic").is_some_and(py::truthy) {
+            let Some(api) = hearing_way(asked, over)? else { return Ok(2) };
+            by_api = api;
+            loading.pick(by_api);
             shown = Some(loading.wanted(agent));
         } else {
             say(&tr(own::here().recorder, &[]));
@@ -585,15 +623,23 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         Some(picked)
     };
     let ears = match ears {
+        // nothing left to fetch, only to load from the cache: the session begins now, and its microphone with it;
+        // what is said before the ears are there is heard once they are
+        Some(loading) if (loading.coming.here() || loading.wanted.cached()) && !loading.behind.is_finished() => {
+            drop(shown);
+            say(&tr(STILL_LOADING, &[]));
+            Some(Arc::new(kalino_voice::hear::later(loading.behind.later())))
+        }
         Some(loading) => {
             let coming = &loading.coming;
             let label = || if coming.now().is_none() { tr("Loading speech recognition", &[]) }
-                           else { tr("Getting the voice models (once)", &[]) };
+                           else { tr("Downloading voice models (one time)", &[]) };
             let loaded = loading.behind.wait(&label, &|| hearing::far(coming.now()), &|| coming.news());
             drop(shown);                            // how the download ended, said in the window first
             match loaded {
                 Ok(ears) => {
-                    done(&tr("Speech recognition is ready, on this computer", &[]), Some(loading.behind.seconds()));
+                    let ready = if by_api { hearing_name()? } else { tr("Speech recognition is ready (on this computer)", &[]) };
+                    done(&ready, Some(loading.behind.seconds()));
                     Some(ears)
                 }
                 Err(why) => {                       // the session goes on typed, as with no microphone found
@@ -617,6 +663,8 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         }
     };
     let (kind, cfg, mut session) = picked;
+    // the words heard the way the settings say as each thing said begins, the turns judged here either way
+    let ears = ears.map(|e| Arc::new(hearing::by_choice(kalino_voice::hear::later(move || Ok(e.clone())), providers_file())));
     if ears.is_some() {
         session.mic = agent.url();
         let dock: Vec<String> = agent.health().get("dock").and_then(Value::as_array).into_iter().flatten()
@@ -624,6 +672,39 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         session.hotwords = own::vocabulary(&dock);
     }
     Ok(engine.start(Begun { session, agent: agent.clone(), kind, cfg, voice, ears, window }))
+}
+
+/// How the user is heard, as kept when it has all it needs; else picked now, before anything of the voice is fetched:
+/// in a terminal with the arrow keys (choose::hearing), and where nobody can be asked there, on this computer this
+/// time; started by an app, in its window (its guide's first step), the start waiting for it. Whether a speech API
+/// hears the words (only the turns' models are loaded then); None when the user leaves.
+fn hearing_way(asked: &Asked, over: &AtomicBool) -> Result<Option<bool>, SettingsError> {
+    let (store, plan) = (providers_file(), chatgpt::store());
+    let kind = match hearing_in_use(&store, &plan)? {
+        Some(kind) => kind,
+        None if asked.by_app() => loop {
+            if over.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if let Some(kind) = hearing_in_use(&store, &plan)? {
+                break kind;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        },
+        None if !screen::input_tty() => LOCAL.to_string(),
+        None => match choose::hearing()? {
+            Some(kind) => kind,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(kind != LOCAL))
+}
+
+/// The way the user is heard, as the start says it once it is ready.
+fn hearing_name() -> Result<String, SettingsError> {
+    let kind = hearing_of(&providers_file())?;
+    let title = speech_providers().into_iter().find(|(k, _)| *k == kind).map(|(_, b)| tr(&b.title, &[])).unwrap_or(kind);
+    Ok(tr("Speech recognition: {name}", &[("name", &title)]))
 }
 
 /// The model the session begins with, and the session made for it on this agent: the one the command line names, else
@@ -642,7 +723,7 @@ fn model(asked: &Asked, key: &str, agent: &own::Agent, out: &Path)
         }
     }
     if !kind.is_empty() && asked.names_a_model() {     // this time only: what kalino starts with stays as it is
-        done(&tr("Model: {name}, this time only. For every time: {command}",
+        done(&tr("Model: {name}, this session only. To keep it: {command}",
                  &[("name", &name(&kind, &cfg, &store)?), ("command", &choose::for_good(&kind, &cfg)?)]), None);
     } else if !kind.is_empty() {                        // kept now, whatever comes after: not asked for again
         keep_in_use(&kind, &cfg, &store, &|line| screen::print(line))?;
@@ -665,10 +746,13 @@ fn model(asked: &Asked, key: &str, agent: &own::Agent, out: &Path)
     Ok(Some((kind, cfg, session)))
 }
 
+/// What the start says when the session begins while speech recognition is still loading from the cache.
+const STILL_LOADING: &str = "Speech recognition is loading; speech is recognized once it is ready.";
+
 /// What the start says when the ears it wanted did not come (their models not fetched, offline, or not loaded): the
 /// session goes on typed, and the next start fetches them again. The review of 12-25: offline, with a recorder that
 /// finds no sound card, the start ended before the task it was given.
-const NO_EARS_NOW: &str = "Speech recognition is not here this time: type what to do for now.";
+const NO_EARS_NOW: &str = "Speech recognition is unavailable. Type your request instead.";
 
 /// Whether a start that only reads what is typed has nothing to read: off a terminal, with nothing put after the
 /// command (`text`; said so), and no window of an app's to type in (`window`: an app started it).
@@ -676,7 +760,7 @@ pub fn untyped(text: &str, window: bool) -> bool {
     if !text.is_empty() || window || screen::input_tty() {
         return false;
     }
-    say(&tr("Typing only: put what to do after it: kalino --no-mic \"open the calculator\"", &[]));
+    say(&tr("For typing only, put the request after it: kalino --no-mic \"open the calculator\"", &[]));
     true
 }
 
@@ -707,7 +791,7 @@ fn named(asked: &Asked, key: &str) -> Chosen {
     let key = if key.is_empty() { choose::server_key(&url)? } else { key.to_string() };
     let chosen = choose::local_server(Some(&[url]), &key);
     if chosen.is_none() {
-        say(&tr("No model answers at {url} (its key: --key-file)", &[("url", &asked.model_url)]));
+        say(&tr("No model responded at {url} (for a key, use --key-file)", &[("url", &asked.model_url)]));
     }
     Ok(chosen)
 }
@@ -730,14 +814,14 @@ fn usual(quiet: bool, window: bool) -> Chosen {
     }
     if let Some((kind, cfg)) = &chosen {
         if !quiet {
-            done(&tr("Model: {name}, as last time (kalino login changes it)", &[("name", &name(kind, cfg, &store)?)]), None);
+            done(&tr("Model: {name}, same as last time (change it with kalino login)", &[("name", &name(kind, cfg, &store)?)]), None);
         }
         return Ok(chosen);
     }
     let (terminal, menu) = (asks_here(), own::here().menu);
     let chosen = if terminal { choose::setup()? } else { choose::local_server(None, "") };
     if let Some((kind, cfg)) = &chosen {
-        done(&tr("Model: {name}, remembered (kalino login changes it)", &[("name", &name(kind, cfg, &store)?)]), None);
+        done(&tr("Model: {name}, saved (change it with kalino login)", &[("name", &name(kind, cfg, &store)?)]), None);
     } else if !menu.is_empty() || window {
         return Ok(Some((String::new(), Cfg::new())));
     } else if terminal {
@@ -786,9 +870,9 @@ fn permitted(agent: &own::Agent, voice: bool) -> Result<(), String> {
             }
             names.iter().map(|(k, n)| (n.clone(), there.contains(k))).collect()
         }, &|| if since.get().elapsed().as_secs_f64() > STILL_MISSING {
-            tr("On, and still no ✓? Quit the terminal app, open it again and run kalino.", &[])
+            tr("Still no ✓ after turning it on? Quit the terminal app, reopen it and run kalino.", &[])
         } else {
-            tr("If asked to quit the terminal, choose Later. This goes on by itself.", &[])
+            tr("If asked to quit the terminal, choose Later. Setup continues automatically.", &[])
         }, 1.0);
         if quit {
             return Err(quit_line());
@@ -816,43 +900,51 @@ pub fn ready(kind: &str, cfg: &Cfg, voice: bool, hears: bool, text: &str, window
     let hears = voice && hears;
     screen::print("");
     if kind.is_empty() {
-        say(&tr("No model yet: {how}.", &[("how", &tr(how_to_pick(system, window), &[]))]));
+        say(&tr("No model selected: {how}.", &[("how", &tr(how_to_pick(system, window), &[]))]));
     }
     say(&if voice && !hears {
         tr("Ready. {wake}", &[("wake", &tr(system.wake, &[]))])
     } else if voice && screen::input_tty() {
-        tr("Ready: just speak, or type here.", &[])
+        tr("Ready. Speak or type here.", &[])
     } else if voice {
-        tr("Ready: just speak.", &[])
+        tr("Ready. Speak your request.", &[])
     } else if !text.is_empty() {
-        tr("On it.", &[])
+        tr("Working on your request.", &[])
     } else {
         tr("Ready.", &[])
     });
     if !kind.is_empty() {
         let where_ = goes_to(kind, cfg, &store)?;
         note(&if voice {
-            tr("What it hears (people nearby too), as text, and screenshots go to {where}.", &[("where", &where_)])
+            tr("What it hears (including people nearby), as text, and screenshots are sent to {where}.", &[("where", &where_)])
         } else {
-            tr("What you type and screenshots go to {where}.", &[("where", &where_)])
+            tr("Typed text and screenshots are sent to {where}.", &[("where", &where_)])
         });
         if capped(kind, &store)? {
             let cap = cap_of(&value(cfg, "cap")).unwrap_or(0.0);
             let prices = provider(kind, &store)?.and_then(|b| b.prices);
             let spent = Ledger::new(places::spend_in(&places::kalino(), kind), cap, prices).spent()
                 .unwrap_or(0.0);
-            note(&tr("Spending: ${spent} of at most ${cap} (kalino login {kind} --cap 10 changes it).",
+            note(&tr("Spending: ${spent} of at most ${cap} (change the cap with kalino login {kind} --cap 10).",
                      &[("cap", &general(cap)), ("spent", &format!("{spent:.2}")), ("kind", kind)]));
         } else if kind != "server" && kind != "chatgpt" {
-            note(&tr("What it costs, it bills you itself; there is no cap here.", &[]));
+            note(&tr("It bills you directly; no cap applies here.", &[]));
         }
+    }
+    let heard_by = crate::providers::hearing_of(&store)?;
+    if let Some(api) = kalino_models::speech::speech_api(&heard_by).filter(|a| voice && !a.address) {
+        let ledger = crate::hearing::speech_ledger();
+        note(&tr("Your voice is sent to {name} to be recognized: ${spent} spent of at most ${cap} (change the cap with \
+                  kalino config audio_cap 10).",
+                 &[("name", &tr(api.title, &[])), ("spent", &format!("{:.2}", ledger.spent().unwrap_or(0.0))),
+                   ("cap", &general(ledger.cap))]));
     }
     note(&if !hears {
         tr("Ctrl-C quits.", &[])
     } else if !system.hush.is_empty() {
         tr("{hush} Ctrl-C quits.", &[("hush", &tr(system.hush, &[]))])
     } else {
-        tr("It listens until you quit with Ctrl-C.", &[])
+        tr("Listening until you press Ctrl-C.", &[])
     });
     screen::print("");
     Ok(())
@@ -886,7 +978,7 @@ pub fn agent_gone(code: i32, log: &str) -> i32 {
     }
     let said: String = log.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
     let said = said.trim();
-    let mut line = tr("Kalino's agent stopped (exit {code}); stopped too.", &[("code", &code.to_string())]);
+    let mut line = tr("Kalino's agent stopped (exit {code}); Kalino stopped too.", &[("code", &code.to_string())]);
     if !said.is_empty() {
         line = format!("{line}\n{}\n{said}", tr("Its log:", &[]));
     }
@@ -947,14 +1039,35 @@ type Outcome<T> = Arc<(Mutex<Option<(Instant, Result<T, String>)>>, Condvar)>;
 
 /// Work begun in a thread as kalino starts, under way while the model is picked (the agent coming up, speech
 /// recognition loading): when it began and ended, and what it gave, until whoever waits for it takes it, or it is let
-/// go. The thread stays until release(): on Linux a process it started ends with it (the parent-death signal follows
-/// the thread that started the process, not the process).
+/// go (or, waited for elsewhere, until that is over: later). The thread stays until release(): on Linux a process it
+/// started ends with it (the parent-death signal follows the thread that started the process, not the process).
 pub struct Behind<T> {
     began: Instant,
     state: Outcome<T>,
     release: std::sync::mpsc::Sender<()>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     worked: Arc<AtomicBool>,                // its work is over, what it gave kept or let go
+}
+
+/// What work behind gave goes now, and what it gives later as soon as it does: Behind::let_go, and the last copy of
+/// Behind::later gone.
+fn let_go<T>(state: &Outcome<T>) {
+    let (lock, cv) = &**state;
+    let mut ended = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let at = ended.as_ref().map_or_else(Instant::now, |(at, _)| *at);
+    let gave = ended.replace((at, Err(LET_GO.into())));
+    drop(ended);
+    drop(gave);
+    cv.notify_all();
+}
+
+/// What work behind gives, waited for elsewhere (Behind::later): let go once this goes.
+struct Held<T>(Outcome<T>);
+
+impl<T> Drop for Held<T> {
+    fn drop(&mut self) {
+        let_go(&self.0);
+    }
 }
 
 /// What a Behind holds once what it gave was taken, or let go.
@@ -1000,16 +1113,26 @@ impl<T: Send + 'static> Behind<T> {
         done.as_mut().map_or_else(|| Err("not done".into()), |(_, got)| std::mem::replace(got, Err(TAKEN.into())))
     }
 
+    /// What it gives, for whoever waits for it elsewhere and without taking it: each call waits until the work is over
+    /// and gives what it gave, which stays here while a copy of this is held (or until it is let go: then that it
+    /// was), and goes with the last.
+    pub fn later(&self) -> impl Fn() -> Result<T, String> + Send + Sync + 'static
+    where
+        T: Clone,
+    {
+        let held = Held(self.state.clone());
+        move || {
+            let (lock, cv) = &*held.0;
+            let done = cv.wait_while(lock.lock().unwrap_or_else(|e| e.into_inner()), |s| s.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+            done.as_ref().map_or_else(|| Err("not done".into()), |(_, got)| got.clone())
+        }
+    }
+
     /// Not wanted any more: what it gave goes now, and what it gives later as soon as it does, not kept until this
     /// goes; its thread ends once its work does.
     pub fn let_go(&self) {
-        let (lock, cv) = &*self.state;
-        let mut ended = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let at = ended.as_ref().map_or_else(Instant::now, |(at, _)| *at);
-        let gave = ended.replace((at, Err(LET_GO.into())));
-        drop(ended);
-        drop(gave);
-        cv.notify_all();
+        let_go(&self.state);
         self.release();
     }
 

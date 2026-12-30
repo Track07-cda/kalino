@@ -29,6 +29,7 @@
 
 ## 🔥 动态
 
+- 🎉 **2026-12-31** 我们发布了 [Kalino 0.2.4](https://github.com/anycua/kalino/releases/tag/v0.2.4)，新增 Intel Mac（预览）、OpenAI 和 Gemini 语音识别，发送、删除、付款前的确认更稳妥，速度更快，操作更准。
 - 🎉 **2026-12-28** 我们发布了 [Kalino 0.2.2](https://github.com/anycua/kalino/releases/tag/v0.2.2)，macOS 和 Linux 新增了窗口版，并优化了工程细节，速度更快，操作更准。
 - 🏆 **2026-12-27** Kalino 在 [SkyBench](https://0xtigerclaw.github.io/skybench/) 的 macOS 和 Linux 榜单上都拿下 Skydive 开源平替第一！🎉
 - 🎉 **2026-12-25** 我们发布了 [Kalino 0.2.1](https://github.com/anycua/kalino/releases/tag/v0.2.1)，速度更快，操作更准，一次能连续执行更多步骤。
@@ -39,7 +40,7 @@
 
 ## 快速开始
 
-Kalino 可以在 **Linux**（x86_64 和 arm64，X11 会话）、**macOS**（15 及以上，Apple 芯片）和 **Windows**（x64）上运行。它是一个编译好的程序，操作桌面的部分和语音识别都随它一起装好。
+Kalino 可以在 **Linux**（x86_64 和 arm64，X11 会话；Wayland 上的 GNOME 为预览版）、**macOS**（15 及以上，Apple 芯片；Intel 芯片为预览版）和 **Windows**（x64）上运行。它是一个编译好的程序，操作桌面的部分和语音识别都随它一起装好。
 
 用 [uv](https://docs.astral.sh/uv/) 安装并启动：
 
@@ -75,7 +76,7 @@ $env:KALINO_INSTALL_DIR='D:\Kalino'; irm https://heykalino.com/install.ps1 | iex
 kalino
 ```
 
-Mac 上 Kalino 是「应用程序」里的一个 App（安装脚本会放进去）：像别的 App 一样打开，或者运行 `kalino`，它会帮你打开。在它的窗口里说话或打字，设置也在窗口里。Linux 上，桌面装有 WebKitGTK 时，`kalino` 会打开同样的窗口。Windows 上 Kalino 在终端里运行，托盘里有它的图标。
+Mac 上 Kalino 是「应用程序」里的一个 App（安装脚本会放进去）：像别的 App 一样打开，或者运行 `kalino`，它会帮你打开。在它的窗口里说话或打字，设置也在窗口里。Linux 上，桌面装有 WebKitGTK 时，`kalino` 会打开同样的窗口。Windows 上，安装脚本会把 Kalino 放进「开始」菜单；系统装有 WebView2 运行时（Windows 11 自带）时，从这里打开或运行 `kalino` 都会打开同样的窗口，托盘里有它的图标。
 
 第一次启动会让你选模型：ChatGPT 订阅、API key 或自己部署的服务，还会下载语音模型（约 1 GB，只下一次）。Mac 上另要给 Kalino 打开四项权限：屏幕录制、辅助功能、输入监控、麦克风，给齐后自动继续。然后直接说。Mac 上单击右 Command 停止听，连按两下接着听。界面语言跟着系统走，想换就用 `kalino --lang en` 或 `kalino --lang zh`，设一次就记住。
 
@@ -117,7 +118,7 @@ Kalino 像人一样在你的应用里点击、打字。中途改口，它马上�
   <img alt="自己部署时：你说话，电脑把语音识别成文字，自己服务器上的模型发回操作，什么都不上传到云端" src="private_zh.svg" width="100%">
 </p>
 
-无论用哪个模型，语音都在你的电脑上识别，声音不会离开它。模型也自己部署时（自己的 GPU 或服务器），截图、屏幕上控件的名字和你说的话同样留在你手里；走 API 时，这些会发给对应的服务商。每次使用的记录留在本机 Kalino 文件夹里的 `runs`（可以在设置里换位置），保存 14 天。详见[文档](https://heykalino.com/zh-cn/docs/)。
+默认情况下，无论用哪个模型，语音都在你的电脑上识别，声音不会离开它；如果改选云端识别服务（火山引擎、OpenAI 或 Gemini），声音和 Kalino 用来听准的应用名会发给那家服务。模型也自己部署时（自己的 GPU 或服务器），截图、屏幕上控件的名字和你说的话同样留在你手里；走 API 时，这些会发给对应的服务商。每次使用的记录留在本机 Kalino 文件夹里的 `runs`（可以在设置里换位置），保存 14 天。详见[文档](https://heykalino.com/zh-cn/docs/)。
 
 ## 选项
 

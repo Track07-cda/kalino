@@ -1,9 +1,10 @@
 //! Kalino's folder: what Kalino keeps of the user's on a computer, in one place of the user's own. Its settings, API
-//! keys and sign-ins, the agent's token, each run's record, and what it unpacks to run; and, unless the user chose
-//! another folder for them (INSTALL_VARIABLE), the versions an installer put there (<folder>/<version>/, its record
-//! beside the program). Outside it, each where its system has such things: the voice models in Hugging Face's cache,
-//! the kalino command in ~/.local/bin, Kalino.app among a Mac's applications, the entry among a Linux desktop's
-//! applications.
+//! keys and sign-ins, the agent's token, each run's record, what the daily look at the releases saw, and what it
+//! unpacks to run; and, unless the user chose another folder for them (INSTALL_VARIABLE), the versions an installer
+//! put there, in a folder of their own (<folder>/versions/<version>/, its record beside the program). Outside it, each
+//! where its system has such things:
+//! the voice models in Hugging Face's cache, the kalino command in ~/.local/bin, Kalino.app among a Mac's
+//! applications, the entry among a Linux desktop's applications.
 //!
 //! The folder is the one KALINO_HOME names, else ~/.kalino on macOS and Linux and %LOCALAPPDATA%\Kalino on Windows,
 //! wherever the program is: as Windows software keeps its settings in the user's folder whichever disk it was
@@ -18,9 +19,14 @@ use std::path::{Path, PathBuf};
 /// The variable that names Kalino's folder.
 pub const VARIABLE: &str = "KALINO_HOME";
 
-/// The variable that names the folder an installer puts the versions in, where it is not Kalino's folder: a disk of
-/// the user's choice. kalino update names it for the installer as the folder its own version is in.
+/// The variable that names the folder an installer puts the versions in (each in its VERSIONS), where it is not
+/// Kalino's folder: a disk of the user's choice. kalino update names it for the installer as the one its own version
+/// is in (install_folder_of).
 pub const INSTALL_VARIABLE: &str = "KALINO_INSTALL_DIR";
+
+/// The folder the versions are in, in the folder an installer puts them in: each in a folder of its version's name
+/// there, <folder>/versions/<version>/. An earlier installer put each beside Kalino's files, <folder>/<version>/.
+pub const VERSIONS: &str = "versions";
 
 /// An installer's record of an install, in its version's folder beside the program: the package's SHA-256, then the
 /// files it put there.
@@ -29,15 +35,22 @@ pub const RECORD: &str = "installed.txt";
 /// The core's settings file, in Kalino's folder (the language is kept in it, and the rest of config's).
 pub const SETTINGS: &str = "settings.json";
 
+/// What the daily look at the releases saw, in Kalino's folder: the day it last looked and the newest version for this
+/// system it saw then (crates/kalino's update).
+pub const NEWEST: &str = "newest.json";
+
 /// The agent's token, in Kalino's folder: the core reads it and its agent on this computer writes it.
 pub const TOKEN: &str = "agent.token";
 
 /// The agent's log, where it has no console to write to (the Windows agent's, in Kalino's folder).
 pub const AGENT_LOG: &str = "agent.log";
 
-/// The Windows agent's own settings in Kalino's folder (its panel shown or not, and where), apart from the core's
-/// settings.json.
+/// The Windows agent's own file in Kalino's folder, apart from the core's settings.json: what an older agent kept there
+/// of the core's settings, until the core has it.
 pub const WINDOW: &str = "window.json";
+
+/// The folder in Kalino's folder where the window's web view keeps its own files (WebView2's, on Windows).
+pub const WEB_VIEW: &str = "webview";
 
 /// The user's home folder.
 pub fn user_home() -> PathBuf {
@@ -78,14 +91,47 @@ pub fn kalino_for(var: &dyn Fn(&str) -> Option<OsString>, home: &Path) -> PathBu
     home.join(".kalino")
 }
 
-/// The folder of versions an installed program is in (Kalino's folder, or the one the user chose for them): the one
-/// above its own, which has the installer's record.
-pub fn versions_of(program: &Path) -> Option<PathBuf> {
-    let folder = program.parent()?;
-    if !folder.join(RECORD).is_file() {
+/// Whether `name` is a version's, as an installer names a version's folder and as its release names the version:
+/// digits and dots.
+pub fn is_version(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// Whether the folder `folder` is an install an installer made: named as a version is, with a record whose first line
+/// is a SHA-256 (the installers' own copies of this: installed in packaging/install.sh, Test-Installed in install.ps1).
+pub fn is_install(folder: &Path) -> bool {
+    let named = folder.file_name().and_then(|n| n.to_str()).is_some_and(is_version);
+    let first = fs::read_to_string(folder.join(RECORD)).ok().and_then(|r| r.lines().next().map(str::to_string));
+    named && first.is_some_and(|f| f.len() == 64 && f.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// The folder of version `version` in the folder `folder` an installer puts the versions in.
+pub fn version_folder(folder: &Path, version: &str) -> PathBuf {
+    folder.join(VERSIONS).join(version)
+}
+
+/// The folder an installed program's version is kept in (Kalino's folder, or the one the user chose for them), its
+/// own folder having the installer's record: the one above VERSIONS, or the one above its own where an earlier
+/// installer put it beside Kalino's files (laid_out_before). None for a program no installer put there.
+pub fn install_folder_of(program: &Path) -> Option<PathBuf> {
+    let own = program.parent()?;
+    if !own.join(RECORD).is_file() {
         return None;
     }
-    folder.parent().map(Path::to_path_buf)
+    let up = own.parent()?;
+    match up.parent() {
+        Some(top) if up.file_name().is_some_and(|n| n == VERSIONS) => Some(top.to_path_buf()),
+        _ => Some(up.to_path_buf()),
+    }
+}
+
+/// Whether an installed program is where an earlier installer put it: in a folder of its version's name beside
+/// Kalino's files (<folder>/<version>/), outside VERSIONS.
+pub fn laid_out_before(program: &Path) -> bool {
+    let (Some(own), Some(folder)) = (program.parent(), install_folder_of(program)) else {
+        return false;
+    };
+    own.parent() != Some(folder.join(VERSIONS).as_path())
 }
 
 /// The agent's token on this computer.

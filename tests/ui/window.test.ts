@@ -147,9 +147,26 @@ describe("the window", () => {
   it("switches between the small panel and the large window, and asks the app to dock or enlarge it", () => {
     click(button("Large window"));
     expect(one(".window").classList.contains("large")).toBe(true);
+    expect(all("button").filter((b) => b.getAttribute("aria-label") === "Minimize")).toEqual([]);   // the system's
     click(button("Small window"));
     expect(one(".window").classList.contains("large")).toBe(false);
     expect(sent).toEqual([sample("host-layout"), { kind: "layout", as: "panel" }]);
+  });
+
+  it("goes into the island as the user speaks, once, and stays while pinned", () => {
+    show({ host: { layout: "panel" } });
+    show({ caption: "open the" });
+    show({ caption: "open the mail" });
+    expect(sent).toEqual([{ kind: "layout", as: "island" }]);
+    show({ caption: "" });
+    show({ caption: "and reply" });
+    expect(sent).toEqual([{ kind: "layout", as: "island" }, { kind: "layout", as: "island" }], "once for each thing said");
+    sent.length = 0;
+    show({ host: { layout: "panel" } });
+    click(button("Pin window"));
+    show({ caption: "and reply" });
+    expect(sent).toEqual([]);
+    expect(button("Unpin window").classList.contains("lit")).toBe(true);
   });
 
   it("opens the view its app asks for: the settings from the menu, and back", () => {
@@ -170,8 +187,10 @@ describe("the window", () => {
     show({ providers: { ...providers, groups: providers.groups.map((g) => ({ ...g,
       providers: g.providers.map((p) => (p.id === "chatgpt" ? { ...p, ready: true } : p)) })) } });
     settings();
-    const checked = all(".provider").filter((p) => p.querySelector(".mark svg"));
-    expect(checked.map((p) => p.querySelector(".title")?.textContent)).toEqual(["DeepSeek"]);
+    const checked = (part: string) => all(`${part} .provider`).filter((p) => p.querySelector(".mark svg"))
+      .map((p) => p.querySelector(".title")?.textContent);
+    expect(checked(".main")).toEqual(["DeepSeek", "On this computer"]);     // the model's, then the way of hearing
+    expect(checked(".side")).toEqual([]);
   });
 
   it("uses a ready provider at a click on its row; opens one that needs something, the one in use, or by its arrow", () => {
@@ -247,6 +266,38 @@ describe("the window", () => {
     expect(item().disabled).toBe(true);
   });
 
+  it("marks the settings with a dot while a newer Kalino is out, its row naming it, and one click updates", () => {
+    const mark = () => all('button[aria-label="Settings"] .mark');
+    show(sample("show-providers"));
+    expect(mark()).toEqual([]);
+    show(sample("show-providers-newer"));                     // the daily look saw a later version
+    expect(mark().length).toBe(1);
+    settings();
+    expect(all("header .mark")).toEqual([]);                  // in the settings the row says it
+    const item = all(".item").find((e) => /updat/i.test(e.textContent ?? "")) as HTMLButtonElement;
+    expect(item.textContent?.trim()).toBe("Update to 0.3.0");
+    expect(item.closest(".setting")?.querySelector(".note")).toBeNull();
+    click(item);
+    expect(sent).toEqual([sample("event-update")]);
+    show(sample("show-providers-updating"));
+    click(button("Back"));
+    expect(mark()).toEqual([]);                               // under way: no dot
+    show(sample("show-providers"));
+    expect(mark()).toEqual([]);
+  });
+
+  it("looks at the releases by itself as the core's setting says, a switch among the general ones", () => {
+    show(sample("show-providers"));
+    show(sample("show-config"));
+    settings();
+    const look = () => all('[role="switch"]').find((b) => b.textContent?.trim() === "Check for updates automatically")!;
+    expect(look().getAttribute("aria-checked")).toBe("true");
+    expect(look().closest(".general")?.parentElement?.querySelector("h2")?.textContent).toBe("General");
+    expect(look().closest(".setting")?.querySelector(".note")).toBeNull();
+    click(look());
+    expect(sent).toEqual([{ kind: "configure", name: "check_updates", value: false }]);
+  });
+
   it("quits Kalino from the foot of the settings", () => {
     show(sample("show-providers"));
     settings();
@@ -311,6 +362,31 @@ describe("the window", () => {
     const always = alwaysSwitch;
     expect(always().getAttribute("aria-checked")).toBe("true");
     expect(text(".value")).toContain("Right Command");          // the shortcut by the app's names for its keys
+    const shortcut = () => all(".item").find((i) => i.textContent?.includes("Listening shortcut"))!;
+    const push = (label: string) => [...shortcut().querySelectorAll<HTMLElement>("button")]
+      .find((b) => b.textContent?.trim() === label);
+    expect(push("Default")).toBeUndefined();                    // at its default: nothing to put back
+    click(push("Change")!);
+    expect(sent).toEqual([sample("host-shortcut")]);            // the app takes the next key pressed
+    expect(shortcut().querySelector(".value")?.textContent).toBe("Press a new shortcut");
+    show({ host: { keys: "F9" } });
+    expect(shortcut().querySelector(".value")?.textContent).toBe("F9");      // the key it took, once it says
+    sent.length = 0;
+    window.dispatchEvent(new KeyboardEvent("keydown", { code: "F9" }));
+    expect(sent).toEqual([{ kind: "key", code: "F9", down: true }]);        // keys pressed in the window, to the app
+    click(push("Change")!);
+    window.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape" }));
+    flushSync();
+    expect(shortcut().querySelector(".value")?.textContent, "a key that changed nothing: as it was").toBe("F9");
+    show({ config: config.config.map((i) => (i.name === "listen_key" ? { ...i, value: [101] } : i)) });
+    sent.length = 0;
+    click(push("Default")!);
+    expect(sent).toEqual([{ kind: "configure", name: "listen_key", reset: true }]);
+    show(config);
+    sent.length = 0;
+    show({ host: { keys: "" } });
+    expect(text(".item .grow")).not.toContain("Listening shortcut");       // an app that watches no keys: no shortcut listed
+    show(sample("app-listening"));
     click(always());
     expect(sent).toEqual([{ kind: "configure", name: "always_listen", value: false }]);
     expect(always().getAttribute("aria-checked")).toBe("true");     // nothing changes before the core says it has
@@ -367,6 +443,27 @@ describe("the core the app started", () => {
   });
 });
 
+describe("a start from a terminal", () => {
+  const running = sample<P.Download>("show-download-running");
+
+  it("opens on the conversation as its voice models come down, and the guide only from the settings", () => {
+    show({ host: { permissions: { missing: [] }, listening: true, always: false } });   // no core: the app started none
+    show(running);
+    show({ download: { ...running.download, done: running.download.total, state: "done" } });
+    show(sample("show-providers"));
+    show(sample("show-chat-note"));
+    expect(all(".guide")).toEqual([]);
+    expect(all("textarea").length).toBe(1);
+    show(sample("show-download-failed"));                       // they did not come: tried again from the settings
+    expect(all(".guide")).toEqual([]);
+    settings();
+    click(all(".item").find((e) => e.textContent?.includes("Finish setup"))!);
+    expect(text(".guide h2")).toEqual(["Downloading voice models"]);
+    click(all("button").find((b) => b.textContent?.trim() === "Try again")!);
+    expect(sent.at(-1)).toEqual(sample("event-retry"));
+  });
+});
+
 describe("the first start's guide", () => {
   const ready = sample<P.Providers>("show-providers").providers;
   const first: P.Status = { ...ready, use: "", name: "", models: [] };
@@ -374,9 +471,13 @@ describe("the first start's guide", () => {
   const head = (title: string) => all(".provider .head").find((e) => e.querySelector(".title")?.textContent === title)!;
   const labelled = (words: string) => all("button").find((b) => b.textContent?.trim() === words) as HTMLButtonElement;
 
+  beforeEach(() => show({ host: { core: { running: true, lines: [] } } }));      // the app the user opened runs it
+
   it("connects a model: a way, a provider, its key, and on once the core says it is ready", () => {
     show({ providers: first });
     expect(text(".guide h2")).toEqual(["Connect a model"]);
+    expect(sent).toEqual([{ kind: "layout", as: "panel" }]);                // the window shows for the guide
+    sent.length = 0;
     expect(text(".guide .item .title")).toEqual(["ChatGPT account", "API", "Self-hosted"]);
     click(all(".guide .item").find((e) => e.textContent?.includes("API"))!);
     expect(text(".provider .head .title")).toEqual(["Claude", "DeepSeek", "Gemini", "OpenAI"]);
@@ -396,6 +497,7 @@ describe("the first start's guide", () => {
 
   it("opens the one provider of a way, and signs in where it needs that", () => {
     show({ providers: first });
+    sent.length = 0;
     click(all(".guide .item").find((e) => e.textContent?.includes("ChatGPT account"))!);
     click(labelled("Sign in with ChatGPT…"));
     expect(sent).toEqual([sample("event-login")]);
@@ -403,9 +505,24 @@ describe("the first start's guide", () => {
     expect(text(".guide .item .title")).toEqual(["ChatGPT account", "API", "Self-hosted"]);
   });
 
+  it("signs out of the ChatGPT plan once signed in, and offers it only then", () => {
+    const providers = sample<P.Show & { providers: P.Status }>("show-providers").providers;
+    const plan = (signed: boolean) => ({ providers: { ...providers, groups: providers.groups.map((g) => ({ ...g,
+      providers: g.providers.map((p) => (p.id === "chatgpt"
+        ? { ...p, needs: signed ? [] : ["login"], ready: signed, detail: signed ? "Signed in" : p.detail } : p)) })) } });
+    show(plan(false));
+    settings();
+    click(all(".provider").find((p) => p.textContent?.includes("ChatGPT plan"))!.querySelector(".more")!);
+    expect(all(".provider .actions button").map((b) => b.textContent)).not.toContain("Sign out");
+    show(plan(true));
+    click(all(".provider .actions button").find((b) => b.textContent === "Sign out")!);
+    expect(sent).toEqual([sample("event-logout")]);
+  });
+
   it("asks for each permission still missing, and goes on once the app says they are given", () => {
     show(sample("show-providers"));
     show(sample("app-permissions"));
+    sent.length = 0;
     expect(text(".guide h2")).toEqual(["Grant permissions"]);
     expect(text(".guide .item .title")).toEqual(["Screen Recording", "Input Monitoring"]);
     click(all(".guide .item").find((e) => e.textContent?.includes("Screen Recording"))!.querySelector("button")!);
@@ -419,6 +536,7 @@ describe("the first start's guide", () => {
   it("shows the voice models coming down, why they did not come, and tries again", () => {
     show(sample("show-providers"));
     show(running);
+    sent.length = 0;
     expect(text(".guide h2")).toEqual(["Downloading voice models"]);
     expect(text(".download .detail")).toEqual(["300 / 938 MB"]);
     expect(one(".bar").getAttribute("aria-valuenow")).toBe("32");
@@ -442,6 +560,20 @@ describe("the first start's guide", () => {
     settings();
     click(all(".item").find((e) => e.textContent?.includes("Finish setup"))!);
     expect(text(".guide h2")).toEqual(["Connect a model"]);
+  });
+
+  it("on Later with no way of hearing picked, takes this computer's, so the start goes on", () => {
+    const speech = { use: "", providers: ready.speech!.providers };
+    show({ providers: { ...first, speech } });
+    sent.length = 0;
+    click(one(".later"));
+    expect(sent).toEqual([{ kind: "use", provider: speech.providers[0].id, set: {} }]);
+    show({ providers: { ...first, speech: { ...speech, use: speech.providers[0].id } } });
+    sent.length = 0;
+    settings();
+    click(all(".item").find((e) => e.textContent?.includes("Finish setup"))!);
+    click(one(".later"));
+    expect(sent.filter((e) => (e as { kind: string }).kind === "use")).toEqual([]);   // picked already: kept
   });
 
   it("says it is done once all is set, and nothing more", () => {

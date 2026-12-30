@@ -10,7 +10,7 @@
 use crate::bpe::Bpe;
 use crate::mel::{samples, Mel, HOP, N_FFT, SR};
 use crate::models::{model, Model};
-use crate::onnx::{floats, Inputs, Net};
+use crate::onnx::{floats, joined, Inputs, Net};
 use crate::words::{hotwords, letters, recited, sounds, unrecited};
 use ort::session::RunOptions;
 use ort::value::Tensor;
@@ -182,15 +182,22 @@ pub fn recognizer() -> Model {
 }
 
 impl Qwen3Asr {
+    /// The three sessions and the tokenizer loaded side by side, each on a thread of its own: the load takes as long
+    /// as the decoder's session (0.76 GB, most of it), not as long as all four one after another.
     pub fn load(threads: usize) -> Result<Qwen3Asr, String> {
         let m = recognizer();
         let net = |name: &str| Net::open(&m.file(name)?, threads);
-        let conv = net("conv_frontend.onnx")?;
-        let encoder = net("encoder.int8.onnx")?;
-        let decoder = net("decoder.int8.onnx")?;
+        let words = || Bpe::open(&m.file("tokenizer/vocab.json")?, &m.file("tokenizer/merges.txt")?,
+                                 m.entry["split"].as_str().unwrap_or(""));
+        let (conv, encoder, decoder, tok) = std::thread::scope(|s| {
+            let conv = s.spawn(|| net("conv_frontend.onnx"));
+            let encoder = s.spawn(|| net("encoder.int8.onnx"));
+            let tok = s.spawn(words);
+            let decoder = net("decoder.int8.onnx");
+            (joined(conv), joined(encoder), decoder, joined(tok))
+        });
+        let (conv, encoder, decoder, tok) = (conv?, encoder?, decoder?, tok?);
         let layers = decoder.inputs.iter().filter(|(n, _)| n.starts_with("cache_key_")).count();
-        let tok = Bpe::open(&m.file("tokenizer/vocab.json")?, &m.file("tokenizer/merges.txt")?,
-                            m.entry["split"].as_str().unwrap_or(""))?;
         let size = |net: &Net, name: &str, dim: usize| {
             net.size(name, dim).ok_or_else(|| format!("the recognizer's graph does not size {name}"))
         };

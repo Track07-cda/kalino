@@ -20,8 +20,10 @@ fn main() {
 }
 
 /// Kalino's folder named for every program this one starts (its agent, its ears, an installer), as this one found it,
-/// before any thread; what earlier versions kept elsewhere moved into it (places::gather), the user told once where
-/// from, on stderr. Not for kalino --version or --help, which only say something (an installer reads the version).
+/// before any thread; the install of this version tidied by its installer (update::tidy), the user told where it went
+/// and this process replaced by the program there (where a process can be replaced: elsewhere this one, left whole,
+/// goes on); what earlier versions kept elsewhere moved into it (places::gather), the user told once where from, on
+/// stderr. Not for kalino --version or --help, which only say something (an installer reads the version).
 fn in_one_folder(argv: &[String]) {
     use kalino_base::places;
     let folder = places::kalino();
@@ -29,6 +31,14 @@ fn in_one_folder(argv: &[String]) {
     let _ = places::private_folder(&folder);            // the user's alone, made here before anything writes in it
     if argv.iter().any(|a| ["--version", "-h", "--help"].contains(&a.as_str())) {
         return;
+    }
+    if let Some(moved) = kalino::update::tidy(&kalino::update::program()) {
+        let to = moved.parent().unwrap_or(&moved).display().to_string();
+        eprintln!("{}", kalino_base::lang::tr("Kalino {version} moved to {folder}",
+                                              &[("version", kalino::update::VERSION), ("folder", &to)]));
+        if kalino::update::IN_PLACE {
+            let _ = kalino::update::replace(&moved, argv);         // returns only where it could not
+        }
     }
     let names: Vec<std::ffi::OsString> = [kalino_base::lang::settings(), kalino::providers::providers_file(),
         kalino::providers::keys_of(&kalino::providers::providers_file()), kalino_models::chatgpt::store(),
@@ -39,7 +49,7 @@ fn in_one_folder(argv: &[String]) {
     let from = places::gather(&places::Kept { names: &names, unpacked: kalino_voice::onnx::UNPACKED });
     if !from.is_empty() {
         let from: Vec<String> = from.iter().map(|f| f.display().to_string()).collect();
-        eprintln!("{}", kalino_base::lang::tr("Kalino keeps its files in {folder} now, moved there from {from}",
+        eprintln!("{}", kalino_base::lang::tr("Kalino's files were moved from {from} to {folder}",
                                               &[("folder", &folder.display().to_string()),
                                                 ("from", &kalino_base::lang::listed(&from))]));
     }

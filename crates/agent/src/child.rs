@@ -203,7 +203,7 @@ impl Inner {
                 {
                     let mut s = self.state.lock().unwrap();
                     s.missing = true;
-                    let why = lang::tr("Kalino is not at {path}: install it again", &[("path", &path)]);
+                    let why = lang::tr("Kalino was not found at {path}: reinstall it", &[("path", &path)]);
                     s.output.put(format!("{why}\n").as_bytes());
                 }
                 (self.changed)(false);
@@ -234,6 +234,7 @@ impl Inner {
         let mut command = Command::new(&self.program);
         command.args(&self.arguments).envs(self.environment.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        unseen(&mut command);
         let mut s = self.state.lock().unwrap();
         s.starts += 1;
         s.started_at = Instant::now();
@@ -333,6 +334,19 @@ fn signal(pid: u32, sig: i32) {
 
 #[cfg(not(unix))]
 fn signal(pid: u32, _sig: i32) {
-    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).stdout(Stdio::null())
-        .stderr(Stdio::null()).status();
+    let mut kill = Command::new("taskkill");
+    kill.args(["/PID", &pid.to_string(), "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+    unseen(&mut kill);
+    let _ = kill.status();
 }
+
+/// A console program the app starts (the core, taskkill) given no console window on Windows (parent::NO_WINDOW): the
+/// app has none of its own to share, and one would come up on the user's screen.
+#[cfg(windows)]
+fn unseen(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(crate::parent::NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn unseen(_command: &mut Command) {}

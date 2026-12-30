@@ -216,6 +216,33 @@ public final class Rest {
         }
     }
 
+    /// Seconds waited until the action has shown on the screen: until a look shows the screen changed (beyond a
+    /// small box, what is busy on its own aside), the first change, or Timing.lookNoChange has gone by without one.
+    /// A step of a run waits this long, not for the screen to come to rest, where the step after it is a click the
+    /// core reads under before it goes (POST /run's "shown"); the last step and one that brings another window or app
+    /// forward wait for the rest. No Timing.busyRest here: that wait is for a change inside the busy box to show in a
+    /// picture, and none is taken. Within a run, the key the step before pressed is still animating and makes the
+    /// keys a busy box: each key of a calculator waited busyRest for its rest. The same as the Linux and Windows
+    /// agents' (crates/agent/src/rest.rs).
+    public func shown() throws -> Double {
+        guard let redraws else {
+            return try polled(rest: 0, noChange: Timing.lookNoChange, longest: Timing.longest)
+        }
+        while true {
+            let (count, fresh, at) = redraws.since(seen, outside: busy)
+            if fresh {                              // redrawn where it counts since the last look at it
+                try look(count: count, at: at)
+            }
+            let waited = monotonic() - t0
+            if changed || waited >= Timing.lookNoChange {
+                return rounded(waited)
+            }
+            if !fresh {
+                redraws.wait(after: count, timeout: t0 + Timing.lookNoChange - monotonic())
+            }
+        }
+    }
+
     /// Seconds waited, once the screen has changed and held still for `rest`, or not changed for `noChange`, or
     /// `longest` is up.
     public func until(rest: Double, noChange: Double, longest: Double) throws -> Double {

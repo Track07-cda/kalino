@@ -98,7 +98,10 @@ fn the_apps_own_message_is_the_schemas() {
 #[test]
 fn each_sample_goes_where_it_belongs() {
     let (events, hosts, shows) = (samples("event"), samples("host"), samples("show"));
-    assert!(events.len() >= 7 && hosts.len() == HostEvent::ALL.len() && shows.len() >= 5);
+    assert!(events.len() >= 7 && shows.len() >= 5);
+    let kinds: std::collections::BTreeSet<String> = hosts.iter()
+        .map(|(_, text)| object(text)["kind"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(kinds, HostEvent::ALL.iter().map(|e| e.name().to_string()).collect(), "a sample of each host event");
     for (name, text) in &events {
         assert_eq!(route(text), Route::Inbox(object(text)), "{name}");
     }
@@ -115,6 +118,16 @@ fn each_sample_goes_where_it_belongs() {
         let named = name.trim_end_matches(".json").split('-').nth(1).unwrap();
         assert_eq!(kind(&object(text)).map(Shown::name), Some(named), "{name}");
     }
+}
+
+/// The later version a providers message names for Kalino's update, which the tray's item updates to: empty where it
+/// names none; none from a message that is no providers message.
+#[test]
+fn the_later_version_is_the_one_the_providers_message_names() {
+    assert_eq!(newer(&sample("show-providers")), Some(String::new()));
+    assert_eq!(newer(&sample("show-providers-newer")), Some("0.3.0".to_string()));
+    assert_eq!(newer(&sample("show-state-acting")), None);
+    assert_eq!(newer(&object(r#"{"providers": {}}"#)), Some(String::new()), "a core with no item that updates");
 }
 
 #[test]

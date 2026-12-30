@@ -43,12 +43,12 @@ use kalino_desktop::drive::{Desktop, STALE};
 use kalino_judge::aim::{aim, found, found_in_window, other_than, reads_as, Found, Reading, REACH, REACH_BUDGET,
                         WINDOW_BUDGET};
 use kalino_judge::gate::{admit, GateState};
-use kalino_judge::safety::{delete_key, edits_entry, for_deleting_alone, framed, lands_on, refuse, same_act, same_doing,
-                            KEYPAD_REACH, SAME_POINT};
+use kalino_judge::safety::{unasked_act, delete_key, edits_entry, for_deleting_alone, framed, lands_on, places_named, refuse, same_act,
+                            same_doing, KEYPAD_REACH, SAME_POINT};
 use kalino_judge::watch;
 use kalino_models::systemone::SystemOne;
 use kalino_planner::brief::{role_words, Failed, Planner};
-use kalino_wire::action::PRESSES;
+use kalino_wire::action::{takes_typing, PRESSES};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -74,6 +74,8 @@ pub const HELD_STILL: usize = 2;
 /// (held_from), asking every FOCUS_LOOK seconds: a window comes forward a moment after the click or key that brings it.
 pub const FOCUS_LAG: f64 = 0.3;
 pub const FOCUS_LOOK: f64 = 0.05;
+/// How long a key after typing waits for a suggestion list to open (held_from).
+pub const TYPED_LIST: f64 = 0.12;
 pub const WAIT_PIECE: f64 = 0.5;     // seconds of a wait between two looks at the gate
 pub const LOOK_AGAIN: f64 = 1.0;     // seconds after a look that failed before the core hears of it, and looks again
 pub const COMING_EVERY: f64 = 0.25;  // seconds at least between two words to the core that a reply is still coming
@@ -82,16 +84,25 @@ pub const LETS_GO: [(&str, &str); 2] = [("key_down", "key_up"), ("mouse_down", "
 pub const KEYS_ARRIVE: f64 = 0.3;    // seconds after such a step in which its last keys may still come in
 pub const COUNTED: f64 = 2.0;        // seconds the user waits before the terminal counts them
 pub const SILENT: f64 = 10.0;        // seconds of nothing but zeros from a microphone just opened before the user is told
-pub const EAR_EVERY: f64 = 1.0;      // seconds between two looks at whether the desktop passes on what the user says
+pub const EAR_EVERY: f64 = 0.2;      // seconds between two looks at whether the desktop passes on what the user says
+pub const ESC_UNHEARD: f64 = 0.5;   // seconds between two asks for presses of Esc while the agent hears no keys
+pub const RUN_CLOSE_SEEN: f64 = 0.6; // seconds after the run closes the microphone in which its going off is that close
 pub const RATE: f64 = 16000.0;       // the microphone's samples a second (16-bit, the first of its channels)
 /// What the user is told when the microphone gave no sound at all: none plugged in, none it may use, a recorder that
 /// ended at once.
-pub const UNOPENED: &str = "The microphone did not open: see whether one is connected and allowed for this terminal, \
-                            then run kalino again.";
+pub const UNOPENED: &str = "The microphone could not be opened. Check that one is connected and allowed for this \
+                            terminal, then run kalino again.";
 /// A live microphone's stream ended while the run goes on: it failed (Python's ConnectionError), so said.
 pub fn stream_ended() -> String {
     format!("{}: the microphone's stream ended", Exception::ConnectionError)
 }
+/// Seconds before a microphone whose stream ended is asked for again (Shared::microphone_again): one for each try, the
+/// last again from then on.
+pub const MIC_AGAIN: [f64; 4] = [1.0, 2.0, 5.0, 10.0];
+/// A microphone's pieces as they come (16 kHz, 16-bit), or why it stopped.
+pub type Pieces = Box<dyn Iterator<Item = Result<Vec<u8>, String>> + Send>;
+/// A microphone asked for again: open once more, or why not.
+pub type Reopen = Box<dyn FnMut() -> Result<Pieces, String> + Send>;
 
 /// Seconds in all the end of a run waits for the workers of the core's requests still under way (Live::finish). A
 /// request the core gave up the planner drops at once where it can (it shuts the reply's stream), so its worker ends
@@ -570,6 +581,18 @@ struct AskedClick {
     args: Json,
 }
 
+/// Asked clicks by the click they are under: those of one click come one after another, its point and doing alike.
+fn clicks(all: &[AskedClick]) -> Vec<Vec<&AskedClick>> {
+    let mut out: Vec<Vec<&AskedClick>> = Vec::new();
+    for c in all {
+        match out.last_mut() {
+            Some(last) if last[0].at == c.at && last[0].args == c.args => last.push(c),
+            _ => out.push(vec![c]),
+        }
+    }
+    out
+}
+
 struct Talking(Arc<Shared>);
 
 impl Drop for Talking {
@@ -667,11 +690,14 @@ pub struct Shared {
     listening: AtomicBool,
     typing: AtomicBool,
     deaf: AtomicBool,                  // the desktop passes on nothing the user says: not told to, or told not to
+    run_closed_at: Mutex<Option<f64>>, // when the run closed the microphone after the last words (not the user)
+    hushed: AtomicUsize,               // times the user turned hearing off
+    being_heard: Mutex<Option<usize>>, // the request whose words are being heard now
     always: AtomicBool,                // it hears the user all the time, not because they asked (a desktop with no
                                        // switch for it always does)
     silent: AtomicBool,                // that microphone gives nothing but zeros
     sounded: AtomicBool,               // a sound has come from it
-    unheard: AtomicBool,               // the last utterance was lost (the user has been told)
+    unheard: Mutex<String>,            // why the last utterance was lost (the user has been told), "" where it was not
     unhear: Mutex<Option<Arc<Unhear>>>,  // the hearing stopped HEARD_FOR after a finished sentence, unless more come
     answered: AtomicBool,              // the model has answered a request, each of which carries a picture
     early: AtomicUsize,
@@ -687,6 +713,8 @@ pub struct Shared {
     /// the window a streamed batch's keys go to, more of its reply to follow, as its last action left it (held_from),
     /// and whether a wait for a control found that control there (its later clicks go there too: run_action)
     front: Mutex<Option<(String, bool)>>,
+    /// the window and app a streamed batch's last step typed into (held_from)
+    typed: Mutex<Option<(String, String)>>,
     /// when the last step of a streamed batch went out, more of its reply to follow: a wait right after it counts from
     /// then (sit_out)
     sent: Mutex<Option<f64>>,
@@ -830,6 +858,15 @@ impl Shared {
         }
     }
 
+    /// A setting changed while the run goes on (Planner::tune): whether the planner it plans with takes it as it is, its
+    /// conversation kept; one picked and waiting to take over takes it too.
+    pub fn tune(&self, name: &str, value: &Value) -> bool {
+        if let Some((waiting, _)) = lock(&self.swap).as_ref() {
+            waiting.tune(name, value);
+        }
+        self.planner().tune(name, value)
+    }
+
     /// Ctrl-C: the gate shuts at once, and the run ends at its next tick. For the app's handler of the signal, which
     /// puts the terminal back first (close or restore).
     pub fn interrupt(&self) {
@@ -931,7 +968,7 @@ impl Shared {
     /// Something about hearing the user went wrong: said in the panel and the terminal, with what still works.
     fn tell(&self, what: &str) {
         let what = if self.typing.load(Ordering::SeqCst) {
-            tr("{what} Meanwhile you can type in the terminal; Enter sends it.", &[("what", what)])
+            tr("{what} Meanwhile, you can type in the terminal; press Enter to send.", &[("what", what)])
         } else {
             what.to_string()
         };
@@ -981,6 +1018,11 @@ impl Shared {
 
     // -------------------------------------------------------------------------------------------- the user's voice
 
+    /// The key of an utterance's line in the panel, by its name (u1, u2, ...).
+    fn line_key(&self, name: &str) -> String {
+        format!("{}-{name}", self.mark)
+    }
+
     /// The user's words so far, or as they finished them, wherever they are shown; `key`: the utterance's own, for the
     /// panel to rewrite its line.
     fn heard_words(self: &Arc<Self>, text: &str, last: bool, key: &str) {
@@ -1025,7 +1067,15 @@ impl Shared {
                 if u.bell.wait(&mut || u.off.load(Ordering::SeqCst), until) {
                     return;                          // more words came: called off
                 }
+                let always = me.always.load(Ordering::SeqCst);   // heard all the time, it stays open
+                if !always && desk(|| me.desktop.ear()).is_ok_and(|(hears, _)| !hears) {
+                    return;                                       // turned off by the user just now: theirs
+                }
+                if !always {
+                    *lock(&me.run_closed_at) = Some(me.clock.now());   // the run's close, not the user's off
+                }
                 if let Err(ex) = desk(|| me.desktop.listen(false, Some(HEARD_FOR))) {   // tapped again since: begun anew
+                    *lock(&me.run_closed_at) = None;
                     me.log(Who::RUNTIME, &format!("could not close the microphone: {ex}"), false, &[]);
                 }
             }));
@@ -1050,8 +1100,12 @@ impl Shared {
         self.voice(true);
         let line: Arc<Mutex<Option<(usize, String)>>> = Arc::default();     // its request and its line in the panel
         let mut last = String::new();
-        let (me, at) = (self.clone(), line.clone());
+        let (me, at, hushed) = (self.clone(), line.clone(), self.hushed.load(Ordering::SeqCst));
         let heard = move |text: &str, done: bool, lull: bool| {
+            let mut being = lock(&me.being_heard);
+            if me.hushed.load(Ordering::SeqCst) != hushed {
+                return;                            // hearing was turned off while it was said
+            }
             let t = me.now();
             let mut at = lock(&at);
             if at.is_none() {
@@ -1063,15 +1117,17 @@ impl Shared {
                 let name = format!("u{}", requests.len() + 1);
                 requests.push(Request { asked_at: started, first_step, spoken: true, line: name.clone(), ..Request::default() });
                 *at = Some((requests.len() - 1, name));
+                *being = Some(requests.len() - 1);
             }
             let (i, name) = at.clone().unwrap_or_default();
             drop(at);
             if done {
+                being.take_if(|k| *k == i);
                 if let Some(r) = lock(&me.requests).get_mut(i) {
                     (r.final_at, r.text) = (Some(r3(t)), Some(text.to_string()));
                 }
             }
-            me.heard_words(text, done, &format!("{}-{name}", me.mark));
+            me.heard_words(text, done, &me.line_key(&name));
             me.heard_out(done);
             me.put(kalino_base::protocol::Speech { t: t.into(), text: text.into(), r#final: done, lull });
             me.held_still(text, done, &mut last);
@@ -1083,14 +1139,13 @@ impl Shared {
             if let Some(w) = &timing.windows {
                 lock(&me.windows).push(w.clone());
             }
-            if !timing.error.is_empty() {          // the recognizer is down or broke: the user is told, once
+            if !timing.error.is_empty() {          // the recognizer is down or broke: the user is told, once for each why
                 me.log(Who::RUNTIME, &format!("this utterance was not recognized: {}", timing.error), false, &[]);
-                if !me.unheard.load(Ordering::SeqCst) {
-                    me.tell(&tr("I could not make out what you said; say it again. If that does not help, press Ctrl-C \
-                                 and run kalino again.", &[]));
+                if *lock(&me.unheard) != timing.error {
+                    me.tell(&tr("Speech recognition failed: {why}", &[("why", &timing.error)]));
                 }
             }
-            me.unheard.store(!timing.error.is_empty(), Ordering::SeqCst);
+            *lock(&me.unheard) = timing.error.clone();
             let at = lock(&line).clone();
             if let Some((i, _)) = at {
                 let finished = lock(&me.requests).get(i).is_some_and(|r| r.final_at.is_some());
@@ -1178,11 +1233,53 @@ impl Shared {
     fn watch_ear(&self) {
         while !self.over.load(Ordering::SeqCst) {
             if let Ok((hears, always)) = self.desktop.ear() {
-                self.deaf.store(!hears, Ordering::SeqCst);
+                let was_deaf = self.deaf.swap(!hears, Ordering::SeqCst);
+                let by_run = {                     // gone off just after the run closed it: that close, seen
+                    let mut at = lock(&self.run_closed_at);
+                    let fresh = at.is_some_and(|t| self.clock.now() - t <= RUN_CLOSE_SEEN);
+                    if !hears || !fresh {
+                        *at = None;
+                    }
+                    fresh
+                };
+                if !was_deaf && !hears && !by_run {
+                    self.hush();
+                }
                 self.always.store(always, Ordering::SeqCst);
             }
             self.clock.sleep(EAR_EVERY);
         }
+    }
+
+    /// Hearing turned off: the words being said go nowhere, what was planned from them is undone, and the request under
+    /// way stops, as at Esc.
+    fn hush(&self) {
+        self.drop_heard();
+        let busy = { let c = lock(&self.core); c.planning.is_some() || c.acting.is_some() || BUSY.contains(&c.status.as_str()) };
+        if busy {
+            let seq = self.control("stop");
+            self.log(Who::USER, "turned hearing off: the request under way stops", false, &[]);
+            self.put(Control { t: self.now().into(), kind: "stop".into(), seq });
+        }
+    }
+
+    /// The words being heard when hearing turned off go nowhere.
+    fn drop_heard(&self) {
+        let mut heard = lock(&self.being_heard);   // held: words being taken in wait till this is done
+        self.hushed.fetch_add(1, Ordering::SeqCst);
+        let Some(i) = heard.take() else { return };
+        let t = self.now();
+        match lock(&self.requests).get_mut(i) {
+            Some(r) if r.final_at.is_none() => (r.final_at, r.text) = (Some(r3(t)), Some(String::new())),
+            _ => return,
+        }
+        self.log(Who::USER, "turned hearing off: the words being said are dropped", false, &[]);
+        if self.serves("chat") {
+            let line = lock(&self.requests).get(i).map(|r| r.line.clone()).unwrap_or_default();
+            self.desktop.chat("user", "", &self.line_key(&line), "", "");   // no text: its words dropped
+        }
+        self.view.heard("", true);
+        self.put(kalino_base::protocol::Speech { t: t.into(), text: String::new(), r#final: true, lull: false });
     }
 
     /// A real microphone's pieces as they come (16 kHz, 16-bit; the first of its `channels`), watched for the user,
@@ -1223,12 +1320,58 @@ impl Shared {
                     me.silent.store(true, Ordering::SeqCst);
                     me.log(Who::RUNTIME, &format!("nothing but zeros from the microphone for {zeros:.0} s"), false, &[]);
                     let seconds = (zeros.round_ties_even() as i64).to_string();
-                    me.tell(&tr("Not a sound from the microphone in {seconds} seconds: see whether it is muted, or not \
+                    me.tell(&tr("No sound from the microphone for {seconds} seconds. Check that it is not muted and is \
                                  the one you speak into.", &[("seconds", &seconds)]));
                 }
             }
             Some(Ok(piece))
         })
+    }
+
+    /// microphone(), with a microphone that `reopen` asks for again whenever its stream ends while the run goes on (a
+    /// device unplugged, AirPods taken out): after MIC_AGAIN's seconds, further apart each try, until it opens. The user
+    /// is told once each time it stops that Kalino listens again once it is back; the trace has each try that fails, and
+    /// its return. What is said meanwhile is not heard. Until 12-28 a microphone that ended was not asked for again:
+    /// the user had to quit Kalino and start it again to be heard. One that ends as the run ends (Kalino quit from its
+    /// menu on Windows: its agent, whose microphone it is, ends a moment before the run hears of it) is not news: the
+    /// first wait comes before anything is said, and a run over by then says nothing of it.
+    pub fn microphone_again(self: &Arc<Self>, mic: Pieces, channels: usize, reopen: Reopen)
+                            -> impl Iterator<Item = Result<Vec<u8>, String>> + Send + 'static {
+        let me = self.clone();
+        let (mut mic, mut reopen) = (mic, reopen);
+        let pieces = std::iter::from_fn(move || loop {
+            let why = match mic.next() {
+                Some(Ok(piece)) => return Some(Ok(piece)),
+                Some(Err(e)) => e,
+                None => stream_ended(),
+            };
+            if me.over.load(Ordering::SeqCst) {
+                return None;
+            }
+            me.clock.sleep(MIC_AGAIN[0]);
+            if me.over.load(Ordering::SeqCst) {
+                return None;
+            }
+            me.log(Who::RUNTIME, &format!("microphone stopped: {why}; asking for it again"), false, &[]);
+            me.tell(&tr("The microphone stopped; Kalino resumes listening when it is back.", &[]));
+            let mut tries = 0;
+            mic = loop {
+                if tries > 0 {
+                    me.clock.sleep(MIC_AGAIN[tries.min(MIC_AGAIN.len() - 1)]);
+                    if me.over.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                }
+                tries += 1;
+                match reopen() {
+                    Ok(back) => break back,
+                    Err(e) => me.log(Who::RUNTIME, &format!("the microphone did not open again (try {tries}): {e}"), false, &[]),
+                }
+            };
+            me.log(Who::RUNTIME, &format!("the microphone is back after {tries} tries"), true, &[]);
+            kalino_voice::levels::forget_level();     // another microphone, it may be
+        });
+        self.microphone(pieces, channels)
     }
 
     // ------------------------------------------------------------------------------------------------ workers
@@ -1237,12 +1380,14 @@ impl Shared {
         let t = self.now();
         match desk(|| self.desktop.observe(&rid, t)) {
             Ok(obs) => {
-                lock(&self.steps).push(Pass { observe: self.now() - t, ..Pass::default() });
+                let seconds = self.now() - t;
+                lock(&self.steps).push(Pass { observe: seconds, ..Pass::default() });
                 *lock(&self.screen) = Some(obs.screen.clone());
                 *lock(&self.shown) = obs.windows.clone();
                 let front = if obs.frontmost.is_empty() { "no window" } else { &obs.frontmost };
-                self.log(Who::SCREEN, &format!("observe {rid}: front {front}, {} windows", obs.windows.len()), true,
-                         &[("image", json!(obs.image))]);
+                let mut extra = vec![("image", json!(obs.image))];
+                extra.extend(self.look_took(&rid, Some(seconds), false));
+                self.log(Who::SCREEN, &format!("observe {rid}: front {front}, {} windows", obs.windows.len()), true, &extra);
                 self.put(Observed { t: self.now().into(), request: rid, observation: Some(obs), error: String::new() });
             }
             Err(ex) => {
@@ -1375,13 +1520,13 @@ impl Shared {
     /// Whether the user's words say yes to the step put to them; a reading that fails is a no.
     fn check_yes(self: &Arc<Self>, c: CheckYes) {
         let t = self.now();
-        let (yes, error) = match model(|| self.planner().check_yes(&c)) {
-            Ok(yes) => (yes, String::new()),
-            Err(f) => (false, format!("{}: {f}", f.kind())),
+        let ((yes, all), error) = match model(|| self.planner().check_yes(&c)) {
+            Ok(answer) => (answer, String::new()),
+            Err(f) => ((false, false), format!("{}: {f}", f.kind())),
         };
         self.log(Who::JUDGE, &lx::yes_check_line(&c.request, self.now() - t, yes, &c.act, &c.answer, &error),
                  error.is_empty(), &[]);
-        self.put(YesChecked { t: self.now().into(), request: c.request, yes, error });
+        self.put(YesChecked { t: self.now().into(), request: c.request, yes, all, error });
     }
 
     /// Whether words heard with nothing going on were said to somebody else; a reading that fails takes them as said
@@ -1457,15 +1602,19 @@ impl Shared {
             *lock(&self.shown) = look.windows.clone();
             lock(&self.steps).push(Pass::default());       // the next plan starts from this look
             let front = if look.frontmost.is_empty() { "no window" } else { &look.frontmost };
+            let mut extra = vec![("image", json!(look.image))];
+            extra.extend(self.look_took(&look.obs_id, None, false));
             self.log(Who::SCREEN, &format!("look first {}: front {front}, {} windows, screen not at rest yet", look.obs_id,
-                                           look.windows.len()), true, &[("image", json!(look.image))]);
+                                           look.windows.len()), true, &extra);
         }
-        let looked = look.is_some();
+        let looked = look.as_ref().map(|l| l.obs_id.clone());
         self.put(Executed { t: self.now().into(), action_id: a.action_id.clone(), status, reason, look });
-        if !looked {
-            self.view.still(false);
-        } else {                                     // after Executed, so the core knows the look its Settled is about
-            self.work(format!("settle {}", a.action_id), Some(format!("{}:rest", a.action_id)), move |s| s.settle(a.action_id));
+        match looked {
+            None => self.view.still(false),
+            Some(look) => {                          // after Executed, so the core knows the look its Settled is about
+                self.work(format!("settle {}", a.action_id), Some(format!("{}:rest", a.action_id)),
+                          move |s| s.settle(a.action_id, look));
+            }
         }
     }
 
@@ -1498,9 +1647,12 @@ impl Shared {
     /// typing into the window it went into was held back. While it waits, the gate holding the step back (a stop, a
     /// pause, new words) ends the wait with the gate's why (the review of 12-25: a stop during the wait let the typing
     /// go out once the window came in front).
-    fn held_from(&self, r: &Action, at: usize, target: &str) -> Result<Option<(String, String)>, String> {
+    fn held_from(&self, r: &Action, at: usize, target: &str, typed: Option<&str>) -> Result<Option<(String, String)>, String> {
         if at == 0 || !PRESSES.contains(&r.kind.as_str()) {
             return Ok(None);
+        }
+        if typed.is_some() {
+            self.clock.sleep(TYPED_LIST);
         }
         let until = self.now() + FOCUS_LAG;
         loop {
@@ -1509,7 +1661,9 @@ impl Shared {
                 return Err(gate);
             }
             match desk(|| self.desktop.focused()) {
-                Ok(front) if front.0 == target => return Ok(Some(front)),
+                Ok(front) if front.0 == target || typed.is_some_and(|app| !app.is_empty() && front.1 == app) => {
+                    return Ok(Some(front));
+                }
                 Ok(_) if self.now() >= until => return Err("window_changed".into()),
                 Ok(_) => self.clock.sleep(FOCUS_LOOK),
                 Err(ex) => return Err(format!("focus unknown: {}", ex.words)),
@@ -1523,8 +1677,9 @@ impl Shared {
     /// front and its app, as read last, where it was) or Err(why it does not go). The review of 12-25, again: the
     /// window in front was read for a shortcut or Enter after the gate was asked, and a stop or another app's window
     /// that came meanwhile got the key.
-    fn last_checks(&self, r: &Action, gated: &Action, at: usize, target: &str) -> Result<Option<(String, String)>, String> {
-        let mut front = self.held_from(r, at, target)?;
+    fn last_checks(&self, r: &Action, gated: &Action, at: usize, target: &str, typed: Option<&str>)
+        -> Result<Option<(String, String)>, String> {
+        let mut front = self.held_from(r, at, target, typed)?;
         if front.is_none() && r.kind == "keys" && !in_place(&r.kind, &r.args) {
             front = Some(desk(|| self.desktop.focused()).map_err(|ex| format!("focus unknown: {}", ex.words))?);
         }
@@ -1543,10 +1698,13 @@ impl Shared {
     ///
     /// A streamed action (`after` steps of its batch before it) runs as the later steps of that batch do; with `more`
     /// of the batch to follow, no look is taken after it. Blind (Setup.blind), a step goes without the screen coming to
-    /// rest before a key, a text typed or a named click (that click's name is checked at its turn: found there or near,
-    /// it goes; else it is looked for again until the screen has come to rest, then checked as before); the screen
-    /// comes to rest before a click that names nothing, after the last step, and after one that is not in place (an app
-    /// brought forward, a shortcut, Enter: what it brought up is where the keys after it go, held_from).
+    /// rest before a key, a text typed or a named click whose name is read at its point (that click's name is checked
+    /// at its turn: found there or near, it goes; else it is looked for again until the screen has come to rest, then
+    /// checked as before); before any other click of the batch on a control with a name, it waits only until it has
+    /// shown (shows_first), and that click goes at once where what is under its point is what was read there as the
+    /// batch began, else as a blind one does; the screen comes to rest before a click that names nothing where no
+    /// control with a name is read, after the last step, and after one that is not in place (an app brought forward, a
+    /// shortcut, Enter: what it brought up is where the keys after it go, held_from).
     fn run_action(&self, a: &Action, on: Option<&(String, String)>, after: usize, more: bool,
                   next: Option<&(String, Json)>) -> (String, String, Option<Observation>) {
         lock(&self.pads).clear();
@@ -1556,6 +1714,7 @@ impl Shared {
         // in having come up as the batch asked
         let (mut target, mut came) = lock(&self.front).take().filter(|_| after > 0)
             .unwrap_or_else(|| (a.window.clone(), false));
+        let mut typed = lock(&self.typed).take().filter(|_| after > 0);
         // when the step before went out, for a wait right after it (sit_out): a streamed batch's from the action before
         let mut sent = lock(&self.sent).take().filter(|_| after > 0);
         let why = self.admitted(a, after > 0);
@@ -1609,6 +1768,7 @@ impl Shared {
             *lock(&self.refusal) = Some((a.action_id.clone(), under));
             return ("refused".into(), refused, None);
         }
+        self.unasked(&a, seen.as_deref());
         let parts = step_parts(&a.kind, &a.args);
         let (mut status, mut reason, mut look) = ("done".to_string(), String::new(), None);
         let mut told: Vec<String> = Vec::new();         // what the steps that ran say of how they ran (Outcome)
@@ -1616,6 +1776,7 @@ impl Shared {
         // the step before was let come to rest, or there was none (blind, it may not have been: Setup.blind)
         let mut rested = after == 0 || !self.unrested.load(Ordering::SeqCst);
         self.unrested.store(false, Ordering::SeqCst);
+        let mut shown = false;                          // the step before waited only until it had shown (shows_first)
         let mut n = 0;
         while n < parts.len() {
             let (kind, args) = &parts[n];
@@ -1644,8 +1805,15 @@ impl Shared {
                 };
                 (read, named, found)
             };
+            // it goes now: its name found at or near its point, as a blind step's is; after a step that waited only
+            // until it had shown, a click that names nothing does not go by that, but by what is under its point: what
+            // was there as the batch began (shows_first)
+            let before = seen.as_ref().and_then(|s| s.get(n).cloned().flatten());
+            let goes = |read: &Option<Option<Vec<Element>>>, found: bool| {
+                (found && (!shown || named_as(args).is_some())) || (shown && read.as_ref() == Some(&before))
+            };
             let (mut read, mut named, found) = check(&r);
-            if !rested && !found {                      // blind: looked for again as the screen comes to rest
+            if !rested && !goes(&read, found) {         // looked for again as the screen comes to rest
                 let until = self.now() + BLIND_REST;
                 let mut still = 0;                      // looks in a row that read under the point what the one before did
                 loop {
@@ -1653,7 +1821,8 @@ impl Shared {
                     let (again, moved, found) = check(&r);
                     still = if again.is_some() && again == read { still + 1 } else { 0 };
                     (read, named) = (again, moved);
-                    if found || still >= HELD_STILL || self.now() >= until || !self.admitted(&r, true).is_empty() {
+                    if goes(&read, found) || still >= HELD_STILL || self.now() >= until
+                        || !self.admitted(&r, true).is_empty() {
                         break;
                     }
                 }
@@ -1673,7 +1842,9 @@ impl Shared {
                 _ => None,
             };
             // last: reading the controls and waiting for the window take a moment, and a stop may come meanwhile
-            let keys_from = match self.last_checks(&r, if n > 0 { &r } else { &a }, at, &target) {
+            let takes = kind == "keys" && takes_typing(&args.get("combo").map_or(String::new(), kalino_base::py::str_of));
+            let list = typed.as_ref().filter(|(win, _)| takes && *win == target).map(|(_, app)| app.clone());
+            let keys_from = match self.last_checks(&r, if n > 0 { &r } else { &a }, at, &target, list.as_deref()) {
                 Ok(front) => front,
                 Err(why) => {
                     (status, reason) = ("rejected".into(), why);
@@ -1694,8 +1865,14 @@ impl Shared {
                 r = moved;
             }
             let then = parts.get(n + 1).or(if n + 1 == parts.len() { next } else { None });
+            let into = if kind == "type" {
+                keys_from.clone().or_else(|| desk(|| self.desktop.focused()).ok())
+            } else {
+                None
+            };
             if PRESSES.contains(&kind.as_str()) {
-                r.window = target.clone();              // the agent presses its keys only with that window in front
+                // the agent presses keys only with this window in front; after typing, the list it opened may be
+                r.window = keys_from.as_ref().filter(|_| list.is_some()).map_or_else(|| target.clone(), |f| f.0.clone());
             }
             let until = args.get(UNTIL).map_or(String::new(), |u| u.as_str().unwrap_or("").trim().to_string());
             let ran = if kind == "wait" && !until.is_empty() && held.is_empty() {
@@ -1730,18 +1907,24 @@ impl Shared {
                             Err(ex) => ("failed".into(), ex.to_string()),
                         }
                     } else {
-                        let blind = then.is_some_and(|(next, with)| self.blind && in_place(kind, args)
-                                                          && goes_blind(next, with, self.serves("near")));
-                        let rest = !blind && (then.is_none() || !in_place(kind, args)
-                                              || (then.is_some_and(|t| t.0 == "click") && seen.is_some()));
+                        let under_next = seen.as_ref().and_then(|s| s.get(n + 1).cloned().flatten());
+                        let shows = self.blind && n + 1 < parts.len()
+                            && then.is_some_and(|next| shows_first(kind, args, next, under_next.as_deref()));
+                        let blind = !shows && then.is_some_and(|(next, with)| self.blind && in_place(kind, args)
+                                                                     && goes_blind(next, with, self.serves("near")));
+                        let rest = !blind && !shows && (then.is_none() || !in_place(kind, args)
+                                                        || (then.is_some_and(|t| t.0 == "click") && seen.is_some()));
                         sent = Some(self.now());
-                        let got = desk(|| self.desktop.execute(&r, rest))
+                        let got = desk(|| if shows { self.desktop.execute_shown(&r) } else {
+                            self.desktop.execute(&r, rest)
+                        })
                             .unwrap_or_else(|ex| ("failed".into(), ex.to_string()));
                         if !rest && then.is_some_and(|t| t.0 == "keys") && kind == "keys" {
                             self.clock.sleep(KEY_PACE);
                         }
-                        rested = !blind;
-                        self.unrested.store(blind, Ordering::SeqCst);
+                        rested = !blind && !shows;
+                        shown = shows;
+                        self.unrested.store(blind || shows, Ordering::SeqCst);
                         got
                     };
                     if got.0 != STALE {
@@ -1759,6 +1942,7 @@ impl Shared {
             if status != "done" {
                 break;
             }
+            typed = into.filter(|(win, _)| *win == target);
             if !in_place(kind, args) {                  // it rested: what it brought up is in front (held_from)
                 if let Ok((now, app)) = desk(|| self.desktop.focused()) {
                     // an app brought forward: its window; a shortcut or Enter: a window of the app the keys went to
@@ -1796,6 +1980,7 @@ impl Shared {
             reason = told.join(" ");
             if more {
                 *lock(&self.front) = Some((target, came));
+                *lock(&self.typed) = typed;
                 *lock(&self.sent) = sent;
             }
         } else {
@@ -2218,6 +2403,24 @@ impl Shared {
         if why.is_empty() || self.yes(a, &why, on, seen) { String::new() } else { why }
     }
 
+    /// Clicks the model left unmarked on a control whose name carries an act's word among others, run unasked: said
+    /// in the trace, to be counted, every kind of act (where the user lets some go unasked too).
+    fn unasked(&self, a: &Action, seen: Option<&[Option<Vec<Element>>]>) {
+        let Some(seen) = seen else { return };
+        let asks = kalino_base::protocol::ACT_KINDS;
+        for ((kind, args), found) in step_parts(&a.kind, &a.args).into_iter().zip(seen.iter()) {
+            let step = Step { kind, args, label: a.label.clone(), ..Step::default() };
+            let under: Vec<Option<&Element>> = match found.as_deref() {
+                Some(f) if !f.is_empty() => f.iter().map(Some).collect(),
+                _ => vec![None],
+            };
+            if let Some(why) = under.into_iter().find_map(|e| unasked_act(&step, e, true, asks)) {
+                self.log(Who::RUNTIME, &format!("{}: {why} runs unasked, unmarked by the model", a.action_id), false,
+                         &[]);
+            }
+        }
+    }
+
     /// Whether the user's yes lets this action through. Written as the step they said yes to (Action.yes, the core's
     /// same_step), or a click on the control they said yes to however it is written (`on`, the refused action and the
     /// act): either way its clicks that are steps asked about have to be the ones they said yes to (yes_for), each
@@ -2233,7 +2436,7 @@ impl Shared {
                 *kept = None;
             }
             drop(kept);
-            let said = if lands { "runs, the user was asked about it and answered" } else {
+            let said = if lands { "runs: the user said yes" } else {
                 "is asked about again: written as the step the user said yes to, its click is on another control"
             };
             self.log(Who::RUNTIME, &format!("{}: {why} {said}", a.action_id), false, &[]);
@@ -2253,20 +2456,29 @@ impl Shared {
         lands
     }
 
-    /// Whether a click asked about is a click the user said yes to (`r`, of the refused action): doing the same there (judge's
-    /// same_doing), and on the same control, at its point or within its frame as near reads it there now (judge's
-    /// lands_on); where no control was read under either, at the same point (SAME_POINT); one asked about for its
-    /// words alone, with no point, as such a one.
+    /// Whether a click asked about is a click the user said yes to (`r`): the same doing at about its point, or on a
+    /// control of the same name: the only one of that name round its point, or the one in whose frame it lands, or
+    /// where it moved while the only one of its name.
     fn said_yes_to(&self, c: &AskedClick, r: &AskedClick) -> bool {
-        same_doing(&c.args, &r.args) && match (c.at, r.at, &c.control, &r.control) {
+        if !same_doing(&c.args, &r.args) {
+            return false;
+        }
+        if let (Some(at), Some((x, y))) = (c.at, r.at) {
+            if (at.0 - x).hypot(at.1 - y) <= SAME_POINT {
+                return true;                      // where it was asked about, whatever is read under it now
+            }
+        }
+        match (c.at, r.at, &c.control, &r.control) {
             (None, None, None, None) => true,
-            (Some(at), Some((x, y)), None, None) => (at.0 - x).hypot(at.1 - y) <= SAME_POINT,
-            (Some(at), Some((x, y)), Some(el), Some(rc)) if rc.role == el.role && rc.label == el.label => {
-                if at == (x, y) {
-                    return true;
-                }
+            (Some(at), Some((x, y)), Some(el), Some(rc))
+                if kalino_base::py::casefold(&rc.label) == kalino_base::py::casefold(&el.label) => {
                 match self.near(x, y, 1.0) {
-                    Ok(near) => framed(x, y, rc, &near).is_some_and(|f| lands_on(at.0, at.1, el, &f)),
+                    Ok(near) => {
+                        places_named(&rc.label, &near) == 1 || match framed(x, y, rc, &near) {
+                            Some(f) => lands_on(at.0, at.1, el, &f),
+                            None => moved(rc, &near).is_some_and(|f| lands_on(at.0, at.1, el, &f)),
+                        }
+                    }
                     Err(ex) => {
                         self.log(Who::RUNTIME, &format!("cannot read the frame of the control at ({x}, {y}): {ex}"), false,
                                  &[]);
@@ -2279,17 +2491,19 @@ impl Shared {
     }
 
     /// Whether the clicks of an action asked about (`asked`) are clicks the user said yes to (`refused`), each of those
-    /// going with one of them alone (said_yes_to): a yes to one Send lets one click on it run, not two. The recheck of
-    /// 00852f7 (12-24), item 2: 00852f7 let every click asked about run that was like one said yes to, the same one for
-    /// as many as came.
+    /// going with one of them alone (said_yes_to): a yes to one Send lets one click on it run, not two. A click is the
+    /// controls read under it, as many as were read (a menu item and its text, or the item alone): one of them is
+    /// enough.
     fn yes_for(&self, asked: &[AskedClick], refused: &[AskedClick]) -> bool {
-        let mut left: Vec<&AskedClick> = refused.iter().collect();
-        asked.iter().all(|c| match left.iter().position(|r| self.said_yes_to(c, r)) {
-            Some(i) => {
-                left.remove(i);
-                true
+        let mut left = clicks(refused);
+        clicks(asked).iter().all(|cs| {
+            match left.iter().position(|rs| cs.iter().any(|c| rs.iter().any(|r| self.said_yes_to(c, r)))) {
+                Some(i) => {
+                    left.remove(i);
+                    true
+                }
+                None => false,
             }
-            None => false,
         })
     }
 
@@ -2332,8 +2546,27 @@ impl Shared {
         }
     }
 
-    /// Once the screen has come to rest after an action's look: whether it moved on from the look.
-    fn settle(self: &Arc<Self>, action_id: String) {
+    /// What the trace says of how long the look `obs_id` took, where the desktop says (Desktop::took), with the
+    /// runtime's own `seconds` for it: nothing where the desktop says nothing, so a desktop that tells no times (an
+    /// OSWorld guest's) has its trace as before. `rest`: only how long the screen took to come to rest after it.
+    fn look_took(&self, obs_id: &str, seconds: Option<f64>, rest: bool) -> Vec<(&'static str, Value)> {
+        let mut took = self.desktop.took(obs_id);
+        if took.is_empty() {
+            return vec![];
+        }
+        if rest {
+            took.retain(|k, _| k == "rested");
+        }
+        if let Some(s) = seconds {
+            took.insert("seconds".into(), json!(r3(s)));
+        }
+        vec![("took", Value::Object(took))]
+    }
+
+    /// Once the screen has come to rest after an action's look (`look`): whether it moved on from the look. The trace
+    /// has how long it took to come to rest, where the desktop tells its looks' times (look_took).
+    fn settle(self: &Arc<Self>, action_id: String, look: String) {
+        let t = self.now();
         let moved = match desk(|| self.desktop.settled()) {
             Ok(moved) => moved,
             Err(ex) => {
@@ -2343,7 +2576,8 @@ impl Shared {
         };
         self.view.still(false);
         let said = if moved { "changed again, looking again" } else { "same as the first look" };
-        self.log(Who::SCREEN, &format!("settled after {action_id}: {said}"), true, &[]);
+        let took = self.look_took(&look, Some(self.now() - t), true);
+        self.log(Who::SCREEN, &format!("settled after {action_id}: {said}"), true, &took);
         self.put(Settled { t: self.now().into(), action_id, moved });
     }
 
@@ -2384,7 +2618,7 @@ impl Shared {
                     self.hand.fetch_add(1, Ordering::SeqCst);
                     let seq = self.control("pause");
                     self.log(Who::USER, "took over (clicked, scrolled or pressed a key)", false, &[]);
-                    self.view.note(&tr("You used the mouse or the keyboard, so I stopped.", &[]));
+                    self.view.note(&tr("Stopped because the mouse or keyboard was used.", &[]));
                     self.put(Control { t: self.now().into(), kind: "pause".into(), seq });
                 } else if got.0 > seen.0 {
                     *lock(&self.hand_at) = self.now();
@@ -2412,14 +2646,31 @@ impl Shared {
     fn watch_esc(self: &Arc<Self>) {
         let got = caught(|| -> Result<(), Fell> {
             let given = lock(&self.escapes_from).take();
-            let first = match given {
-                Some(seen) => Some(seen),
-                None => self.poll(|after| self.desktop.user_escapes(after), -1)?,
+            let mut got = match given {
+                Some(seen) => seen,
+                None => {
+                    let mut unheard = false;
+                    loop {           // keys not heard: a stop from the window, the island or the tray comes all the same
+                        if self.over.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
+                        match self.poll(|after| self.desktop.user_escapes(after), -1)? {
+                            Some(seen) if !unheard => break seen,
+                            Some(_) => break (0, 0),         // the first stop counted from none
+                            None => {
+                                unheard = true;
+                                self.clock.sleep(ESC_UNHEARD);
+                            }
+                        }
+                    }
+                }
             };
-            let Some(mut got) = first else { return Ok(()) };
             while !self.over.load(Ordering::SeqCst) {
                 let (seen, twice) = got;
-                let Some(now) = self.poll(|after| self.desktop.user_escapes(after), seen)? else { return Ok(()) };
+                let Some(now) = self.poll(|after| self.desktop.user_escapes(after), seen)? else {
+                    self.clock.sleep(ESC_UNHEARD);                // keys unheard for now: asked again
+                    continue;
+                };
                 if self.over.load(Ordering::SeqCst) {
                     return Ok(());
                 }
@@ -2489,6 +2740,22 @@ impl Shared {
 fn goes_blind(kind: &str, args: &Json, names: bool) -> bool {
     kind == "keys" || kind == "type"
         || names && kind == "click" && named_as(args).is_some()
+}
+
+/// Blind (Setup.blind): whether a `kind` step with `args`, in place, goes on once it has shown on the screen
+/// (Desktop::execute_shown), not once the screen has come to rest, before the `next` step of its batch: a click at a
+/// point where a control with a name was read as the batch began (`under`, the deepest first), whose own name will not
+/// tell whether it is there (it names nothing, or its name is not read there: a Windows calculator's 1 is read as One).
+/// That click goes at once where what is under its point is still what was read there, else once it holds still
+/// (run_action). Where what is there has no name (a game drawn on a page), a named click goes blind, as before. Until
+/// 12-28 the step before such a click went blind and the click was read again every BLIND_LOOK until it held still,
+/// about 0.6 s a click of a Windows calculator, or the screen came to rest after the step before it, which a key's
+/// digit is too small to show (the agent's rest::SMALL): NO_CHANGE, 0.4 s a click.
+fn shows_first(kind: &str, args: &Json, (next, with): &(String, Json), under: Option<&[Element]>) -> bool {
+    let under = under.unwrap_or_default();
+    in_place(kind, args) && next == "click" && point(with).is_some()
+        && under.first().is_some_and(|e| !e.called().is_empty())
+        && !named_as(with).is_some_and(|name| under.iter().take(3).any(|e| reads_as(&name, e)))
 }
 
 /// Why a click that names what it clicks, moved onto the thing of that name (`moved`, from `given`; the clicks of a batch
@@ -2673,10 +2940,13 @@ impl Live {
             listening: AtomicBool::new(false),
             typing: AtomicBool::new(false),
             deaf: AtomicBool::new(false),
+            run_closed_at: Mutex::default(),
+            hushed: AtomicUsize::new(0),
+            being_heard: Mutex::default(),
             always: AtomicBool::new(true),
             silent: AtomicBool::new(false),
             sounded: AtomicBool::new(false),
-            unheard: AtomicBool::new(false),
+            unheard: Mutex::default(),
             unhear: Mutex::default(),
             answered: AtomicBool::new(false),
             early: AtomicUsize::new(0),
@@ -2688,6 +2958,7 @@ impl Live {
             blind: setup.blind,
             unrested: AtomicBool::new(false),
             front: Mutex::default(),
+            typed: Mutex::default(),
             sent: Mutex::default(),
             mark,
             watcher: setup.watcher.map(Mutex::new),
@@ -2849,7 +3120,8 @@ impl Live {
         self.resting = waiting;
     }
 
-    /// The model the user picked (Shared::use_planner) takes over, when one is waiting and nothing is under way.
+    /// The model the user picked (Shared::use_planner) takes over, when one is waiting and nothing is under way, from the
+    /// conversation the one before had (until 12-28 it began from nothing, and could not go on with the task).
     fn swap_in(&mut self) {
         let status = self.s.status();
         let busy = BUSY.contains(&status.as_str()) || status == "paused" || status == "halted";
@@ -2857,6 +3129,8 @@ impl Live {
             return;
         }
         let Some((planner, name)) = lock(&self.s.swap).take() else { return };
+        // it goes on from the conversation so far, told as plain lines (Planner::handover, take_over)
+        planner.take_over(self.s.planner().handover());
         *lock(&self.s.planner) = planner.clone();
         self.planners.push(planner.clone());
         self.core.set_server(&own_server(planner.as_ref()));
@@ -3134,11 +3408,11 @@ impl Live {
             } else if listening && self.s.silent.load(Ordering::SeqCst) {
                 tr("No sound from the microphone", &[])
             } else if status == "listening" && let_go {
-                tr("Listening; that seemed to be talk with somebody else", &[])
+                tr("Listening; the last words seemed meant for someone else", &[])
             } else if listening {
                 tr(Overlay::LISTENING, &[])
             } else if typing {
-                tr("Type what to do, then press Enter", &[])
+                tr("Type a request, then press Enter", &[])
             } else {
                 String::new()
             };
@@ -3167,9 +3441,9 @@ impl Live {
     fn how_here(&self) -> String {
         let (listening, typing) = (self.s.listening.load(Ordering::SeqCst), self.s.typing.load(Ordering::SeqCst));
         match (listening, typing) {
-            (true, true) => tr("say “continue” or press Enter to go on", &[]),
-            (true, false) => tr("say “continue” to go on", &[]),
-            (false, true) => tr("press Enter to go on", &[]),
+            (true, true) => tr("say “continue” or press Enter to resume", &[]),
+            (true, false) => tr("say “continue” to resume", &[]),
+            (false, true) => tr("press Enter to resume", &[]),
             _ => String::new(),
         }
     }
@@ -3201,4 +3475,11 @@ impl Live {
             _ => tr("No live input. Restart the request in the terminal.", &[]),
         }
     }
+}
+
+/// The one control of `was`'s role and name in `near`, if only one.
+fn moved(was: &Element, near: &[Element]) -> Option<Element> {
+    let mut alike = near.iter().filter(|e| !was.label.is_empty() && e.role == was.role && e.label == was.label);
+    let one = alike.next()?;
+    alike.next().is_none().then(|| one.clone())
 }

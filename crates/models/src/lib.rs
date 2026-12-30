@@ -5,7 +5,7 @@
 //! goes through (proxies), the requests and their connections (api), which server answers at an address (server), a
 //! System One endpoint (systemone), what a paid call costs and the ledger (spend), a reply and the errors every client
 //! shares (reply), Claude's Messages API (claude), the ChatGPT plan's Responses API over WebSockets and its sign-in
-//! (chatgpt), and Chat Completions APIs (chat).
+//! (chatgpt), Chat Completions APIs (chat), and the hosted speech recognition APIs behind the voice gateway (speech).
 
 pub mod values;
 pub mod proxies;
@@ -17,3 +17,4 @@ pub mod reply;
 pub mod claude;
 pub mod chatgpt;
 pub mod chat;
+pub mod speech;

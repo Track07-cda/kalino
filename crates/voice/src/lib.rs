@@ -7,7 +7,7 @@
 //! turn (endpoint), the microphone cut into turns by it (turns), where an install keeps what goes with the program
 //! (install), ONNX Runtime's library and its sessions (onnx), the listener that
 //! answers the rule with Silero VAD and Smart Turn (listen), what the computer itself plays taken out of the
-//! microphone (echo), the recognizer (asr), the gateway (gateway), and the ears served behind it (hear).
+//! microphone (echo), the recognizer (asr), the gateway (gateway), and the ears loaded and served behind it (hear).
 
 /// The release's version, the core's workspace's (crates/Cargo.toml), which build.rs reads: this crate, built on its
 /// own too, has none of its own.
@@ -23,6 +23,7 @@ pub mod turns;
 pub mod install;
 pub mod onnx;
 pub mod listen;
+pub mod levels;
 pub mod echo;
 pub mod asr;
 pub mod gateway;

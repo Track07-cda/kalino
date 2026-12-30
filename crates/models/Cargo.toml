@@ -3,12 +3,14 @@ name = "kalino-models"
 version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
-description = "How the Kalino core asks a model: the HTTPS connections, the providers' wire formats and the spending ledger"
+description = "How the Kalino core asks a model: the HTTPS connections, the providers' wire formats, the hosted speech APIs and the spending ledger"
 
 [dependencies]
 kalino-base = { path = "../base" }
+kalino-voice = { path = "../voice" }        # the voice gateway's Take, which the speech APIs are heard through (speech)
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }   # Volcengine's gzipped frames
 getrandom = "0.4"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

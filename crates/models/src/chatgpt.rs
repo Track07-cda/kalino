@@ -16,14 +16,13 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kalino_base::vault;
 use kalino_base::{locks, places};
 use serde_json::{json, Map, Value};
-use tungstenite::client::IntoClientRequest;
-use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
 use crate::api::{self, lock, Header, Stop};
@@ -154,11 +153,7 @@ pub fn host_id(path: &Path) -> Result<String, Error> {
     if let Some(known) = kept.get("ext_agent_host_id").and_then(Value::as_str).filter(|k| !k.is_empty()) {
         return Ok(known.to_string());
     }
-    let mut b = random(16);
-    b[6] = (b[6] & 0x0f) | 0x40;                   // a version 4 uuid
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    let made = format!("urn:uuid:{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+    let made = format!("urn:uuid:{}", api::uuid());
     kept = Map::from_iter([("ext_agent_host_id".to_string(), json!(made))]);
     write_kept(path, &kept)?;
     Ok(made)
@@ -268,10 +263,16 @@ pub struct SignIn {
 
 impl SignIn {
     /// A sign-in for the grant kept in `store` (store() for the user's) and this machine's id kept in `host_file`
-    /// (host_file()), coming back to `port` (PORT) on this machine.
+    /// (host_file()), coming back to `port` (PORT) on this machine; with the client the grant was signed in with,
+    /// else one registered anew.
     pub fn new(store: &Path, host_file: &Path, port: u16) -> Result<SignIn, Error> {
         let saved = read_kept(store);
-        let client_id = saved.get("client_id").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or(NEW_CLIENT).to_string();
+        // the client registered by a sign-in that came to its grant, used again; one whose sign-in never did belongs
+        // to whatever account the browser had then, and a workspace of another account's turns it away
+        // (3p_login_workspace_scope_denied): a new one is registered in its place
+        let signed = saved.get("refresh_token").is_some_and(kalino_base::py::truthy);
+        let client_id = saved.get("client_id").and_then(Value::as_str).filter(|c| signed && !c.is_empty())
+            .unwrap_or(NEW_CLIENT).to_string();
         let verifier = token_urlsafe(64);
         let (state, nonce) = (token_urlsafe(24), token_urlsafe(24));
         let redirect = format!("http://127.0.0.1:{port}{CALLBACK}");
@@ -323,7 +324,10 @@ impl SignIn {
         let claims = verify_id_token(id_token, &client_id, &self.nonce, &self.jwks_url)?;
         let sub = claims.get("sub").cloned().unwrap_or(Value::Null);
         if self.saved.get("sub").is_some_and(kalino_base::py::truthy) && self.saved.get("sub") != Some(&sub) {
-            return Err(Error::SignIn("signed in as another account than the saved one: sign out first (kalino logout)".into()));
+            // a registration is its account's (and its workspace's): another account signs in once this one is gone
+            return Err(Error::SignIn(kalino_base::lang::tr(
+                "This is another ChatGPT account than the one signed in. Sign out first (Sign out in the settings, or \
+                 kalino logout), then sign in again.", &[])));
         }
         let scope = or(&tok, "scope").or_else(|| got.get("scope").filter(|s| kalino_base::py::truthy(s)))
             .and_then(Value::as_str).unwrap_or("");
@@ -581,13 +585,9 @@ impl Socket {
     }
 }
 
-/// A connection closed in the background: closing waits on the API's answer to it.
-fn close(mut s: Socket) {
-    let _ = std::thread::Builder::new().name("close".into()).spawn(move || {
-        s.ws.get_ref().set_timeout(1.0);
-        let _ = s.ws.close(None);
-        while s.ws.read().is_ok() {}
-    });
+/// A connection closed in the background.
+fn close(s: Socket) {
+    api::close(s.ws);
 }
 
 #[derive(Default)]
@@ -690,25 +690,9 @@ impl Sockets {
     }
 
     fn dial(&self, token: &str, timeout: f64) -> Result<Socket, Error> {
-        let http = self.url.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
-        let way = api::way(&http)?;
-        let conn = api::dial(&way, timeout)?;
-        let mut ask = self.url.as_str().into_client_request()
-            .map_err(|e| api::Error::Address(format!("{}: {e}", self.url)))?;
-        let headers = ask.headers_mut();
-        for (k, v) in [("Authorization", format!("Bearer {token}")), ("User-Agent", api::USER_AGENT.into())] {
-            let value = v.parse().map_err(|_| api::Error::Address(format!("a header that cannot be sent: {k}")))?;
-            headers.insert(k, value);
-        }
-        let config = WebSocketConfig::default().max_message_size(None).max_frame_size(None);
-        match tungstenite::client::client_with_config(ask, conn, Some(config)) {
-            Ok((ws, _)) => Ok(Socket { ws, opened: Instant::now() }),
-            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(answer))) => {
-                let text = String::from_utf8_lossy(answer.body().as_deref().unwrap_or(&[])).into_owned();
-                Err(api::Error::Api(api::ApiError::new(answer.status().as_u16(), &text, &self.url)).into())
-            }
-            Err(e) => Err(api::Error::Unreached(format!("{} could not be reached: {e}", self.url)).into()),
-        }
+        let headers = [("Authorization".into(), format!("Bearer {token}")), ("User-Agent".into(), api::USER_AGENT.into())];
+        let ws = api::websocket(&self.url, &headers, timeout)?;
+        Ok(Socket { ws, opened: Instant::now() })
     }
 
     /// Closes the free connections: opened with a token since refreshed, or found closed by the API.
@@ -755,7 +739,7 @@ pub struct ChatGPTClient {
     pub keep_reasoning: bool,            // ask for encrypted reasoning so it can go back in the next request
     pub sockets: Arc<Sockets>,
     pub drop_after: f64,                 // DROP_AFTER, but in the tests
-    pub fast: bool,                      // each request asks for FAST_TIER
+    fast: AtomicBool,                    // each request asks for FAST_TIER (set_fast)
     without: Mutex<HashSet<String>>,     // request fields the plan turned down once
     efforts: Mutex<HashMap<String, String>>,   // an effort the model turned down -> the one it takes instead
 }
@@ -763,7 +747,8 @@ pub struct ChatGPTClient {
 impl ChatGPTClient {
     pub fn new(model: &str, session: Arc<dyn Tokens>, sockets: Arc<Sockets>) -> ChatGPTClient {
         ChatGPTClient { model: model.into(), session, timeout: 120.0, keep_reasoning: true, sockets,
-                        drop_after: DROP_AFTER, fast: false, without: Mutex::default(), efforts: Mutex::default() }
+                        drop_after: DROP_AFTER, fast: AtomicBool::new(false), without: Mutex::default(),
+                        efforts: Mutex::default() }
     }
 
     /// The plan's catalog as it comes: {"models": [{"slug", "visibility", "service_tiers", ...}]}, not the API's usual
@@ -903,7 +888,7 @@ impl ChatGPTClient {
             if self.keep_reasoning && !lock(&self.without).contains("include") {
                 kw.insert("include".into(), json!(["reasoning.encrypted_content"]));
             }
-            if self.fast && !lock(&self.without).contains("service_tier") {
+            if self.fast.load(Ordering::SeqCst) && !lock(&self.without).contains("service_tier") {
                 kw.insert("service_tier".into(), json!(FAST_TIER));
             }
             let t0 = Instant::now();
@@ -996,6 +981,12 @@ fn reply(resp: &Value, done: BTreeMap<i64, Value>, first: f64, t0: Instant) -> R
 impl Client for ChatGPTClient {
     fn model(&self) -> &str {
         &self.model
+    }
+
+    /// A plan that turns the fast tier down has it left out from then on (without), as any field it turns down.
+    fn set_fast(&self, on: bool) -> bool {
+        self.fast.store(on, Ordering::SeqCst);
+        on
     }
 
     fn url(&self) -> &str {

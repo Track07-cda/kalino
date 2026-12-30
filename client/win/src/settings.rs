@@ -1,25 +1,19 @@
-//! What the user has set that the agent keeps itself, in a file from one start to the next: whether the conversation
-//! panel shows, and where they put it. The key they tap to be heard and whether they are heard all the time are the
-//! core's to keep (its config message): what an older agent's file holds of those two is handed to the core once
-//! (older), then left out of the file.
+//! What the agent keeps itself in a file of its own (folder::WINDOW), from one start to the next: only what an older
+//! agent's file held of the core's settings (the key the user taps to be heard and whether they are heard all the
+//! time, the core's to keep: its config message), handed to the core once (older), then left out of the file. What
+//! else an older file holds (where its panel was) is not read. And the keys as the core's config message has them
+//! (keys_in).
 
+use crate::bridge;
 use crate::hand::RIGHT_CTRL;
 use crate::wire::Json;
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// A left, a top, a width and a height, in logical units.
-pub type Place = [f64; 4];
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// The keys tapped to be heard, as the core last said (right Ctrl until it does).
     pub trigger: Vec<u16>,
-    /// Heard all the time or not, as the core last said; None until it has (all the time meanwhile).
-    pub always: Option<bool>,
-    pub panel: bool,
-    /// Where the user put the panel and how big they made it; None until they have.
-    pub place: Option<Place>,
     /// What an older agent's file kept of the core's two, by the core's names (listen_key, always_listen), until the
     /// core has them.
     pub older: Json,
@@ -31,7 +25,6 @@ impl Settings {
         let trigger: Vec<u16> = v["trigger"].as_array().map_or(vec![], |a| {
             a.iter().filter_map(|k| k.as_u64()).filter_map(|k| u16::try_from(k).ok()).collect()
         });
-        let place: Vec<f64> = v["place"].as_array().map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect());
         let mut older = Json::new();
         if !trigger.is_empty() && trigger != [RIGHT_CTRL] {
             older.insert("listen_key".into(), json!(trigger));
@@ -39,18 +32,13 @@ impl Settings {
         if let Some(always) = v["always_listen"].as_bool() {
             older.insert("always_listen".into(), json!(always));
         }
-        Settings { trigger: vec![RIGHT_CTRL], always: None, panel: v["panel"].as_bool().unwrap_or(true),
-                   place: Place::try_from(place).ok(), older }
+        Settings { trigger: vec![RIGHT_CTRL], older }
     }
 
-    /// The settings as the file holds them: the panel and its place, and what an older file kept for the core while
-    /// the core does not have it yet (under the names that file gave them).
+    /// The settings as the file holds them: what an older file kept for the core while the core does not have it yet
+    /// (under the names that file gave them).
     pub fn json(&self) -> Value {
         let mut out = Json::new();
-        out.insert("panel".into(), json!(self.panel));
-        if let Some(place) = self.place {
-            out.insert("place".into(), json!(place));
-        }
         if let Some(keys) = self.older.get("listen_key") {
             out.insert("trigger".into(), keys.clone());
         }
@@ -58,11 +46,6 @@ impl Settings {
             out.insert("always_listen".into(), always.clone());
         }
         Value::Object(out)
-    }
-
-    /// Heard all the time, unless the user has turned it off: an agent just started is one to speak to.
-    pub fn hears_always(&self) -> bool {
-        self.always.unwrap_or(true)
     }
 
     pub fn load(file: &Path) -> Settings {
@@ -76,4 +59,12 @@ impl Settings {
         }
         let _ = std::fs::write(file, serde_json::to_vec_pretty(&self.json()).unwrap_or_default());
     }
+}
+
+/// The keys tapped to be heard as a config message of the core's has them (listen_key, which the agent sends it with
+/// bridge::configure); none where it carries no keys, and the ones there are stay.
+pub fn keys_in(config: &Json) -> Vec<u16> {
+    bridge::setting(config, bridge::LISTEN_KEY).and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|k| k.as_u64()).filter_map(|k| u16::try_from(k).ok()).collect())
+        .unwrap_or_default()
 }

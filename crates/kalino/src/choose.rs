@@ -7,26 +7,27 @@
 
 use crate::args::python_float;
 use crate::prompt::{ask, ask_hidden, done, note, pick, say, shell_lines, under_way, Choice};
-use crate::providers::{api_names, base_url_wrong, catalog, define, defined, env_key, keep, kept, listed, offered, provider,
+use crate::providers::{address_wrong, api_names, base_url_wrong, catalog, define, defined, env_key, keep, kept, listed, offered, provider,
                        providers_file,
-                       saved, signed_in, use_of, value, wrong, Cfg, Listed, SettingsError, GROUPS, OTHER, PAID,
-                       RESERVED};
+                       saved, hearing_of, sent_to, signed_in, speech_providers, use_of, value, wrong, Cfg, Listed,
+                       SettingsError,
+                       GROUPS, LOCAL, OTHER, PAID, RESERVED};
 use crate::screen;
 use kalino_base::lang::tr;
-use kalino_base::lexicon::{sign_in_failed_line, unpriced_line};
+use kalino_base::lexicon::sign_in_failed_line;
 use kalino_base::places;
 use kalino_engine::terminal::INDENT;
 use kalino_models::api::split;
 use kalino_models::chatgpt::{self, SignIn};
 use kalino_models::server::{gpus, local_models, ranked, servings, DEFAULT_URLS, SERVER_NAMES};
-use kalino_models::spend::{keep_prices, priced, user_prices};
+use kalino_models::spend::{keep_prices, priced, unpriced_line, user_prices};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::Instant;
 
 /// What the user sees while a provider is asked for its models.
 fn asking_line(provider: &str) -> String {
-    tr("Asking {provider} which models it has", &[("provider", provider)])
+    tr("Getting the {provider} model list", &[("provider", provider)])
 }
 
 /// What the user hears where a provider did not list its models.
@@ -61,7 +62,7 @@ pub const ABOUT: [(&str, &str); 4] = [
     ("ChatGPT account", "Your Plus or Pro plan, signed in with the browser"),
     ("API", "Claude, DeepSeek, Gemini or OpenAI, with your own key"),
     ("Self-hosted", "vLLM, llama.cpp, Ollama or LM Studio: the model it serves"),
-    (OTHER, "Any other that speaks OpenAI's: its address, your key and a model"),
+    (OTHER, "Any OpenAI-compatible API: its address, your key and a model"),
 ];
 /// This machine's server, another one's.
 pub const EXAMPLES: [&str; 2] = ["http://127.0.0.1:8000/v1", "http://192.168.1.20:8000/v1"];
@@ -85,9 +86,9 @@ fn say_kept(line: &str) {
 /// A key typed or pasted by the user, not shown, and asked for again while it holds what no key does; empty when none
 /// is given.
 pub fn ask_key(prompt: &str, optional: bool) -> String {
-    let kept_here = tr("Not shown as you type; kept on this machine, readable by you alone", &[]);
+    let kept_here = tr("Hidden as you type; saved on this machine, readable only by you", &[]);
     loop {
-        let about = if optional { tr("{kept}; Enter for none", &[("kept", &kept_here)]) } else { kept_here.clone() };
+        let about = if optional { tr("{kept}; press Enter for none", &[("kept", &kept_here)]) } else { kept_here.clone() };
         let typed = ask_hidden(prompt, &about);
         let stray = wrong("key", &typed);
         if stray.is_empty() {
@@ -113,17 +114,17 @@ fn takes(kind: &str, key: &str) -> Result<bool, SettingsError> {
     let title = title_of(kind)?;
     let mut cfg = saved(kind, &store())?;
     cfg.insert("key".into(), json!(key));
-    let got = asked(kind, &cfg, &tr("Asking {provider} about the key", &[("provider", &title)]));
+    let got = asked(kind, &cfg, &tr("Verifying the {provider} API key", &[("provider", &title)]));
     if got.refused {
-        say(&tr("{provider} does not take this key:", &[("provider", &title)]));
+        say(&tr("{provider} rejected this key:", &[("provider", &title)]));
         note(&got.why);
     } else if !got.why.is_empty() {
-        say(&tr("{provider} could not be asked about the key, so it is kept unchecked:", &[("provider", &title)]));
+        say(&tr("{provider} could not verify the key; it was saved unverified:", &[("provider", &title)]));
         note(&got.why);
     } else if PAID.contains(&kind) {
-        done(&tr("{provider} takes the key", &[("provider", &title)]), None);
+        done(&tr("{provider} accepted the key", &[("provider", &title)]), None);
     } else {
-        done(&tr("{provider} answers; whether it takes the key shows at the first request", &[("provider", &title)]), None);
+        done(&tr("{provider} responded; the key is verified on the first request", &[("provider", &title)]), None);
     }
     Ok(!got.refused)
 }
@@ -138,7 +139,7 @@ pub fn key_for(kind: &str, optional: bool) -> Result<Option<String>, SettingsErr
     let (mine, env) = (value(&kept(kind, &store())?, "key"), env_key(kind, &store())?);
     let mut have: Vec<(String, String)> = Vec::new();
     if !mine.is_empty() {
-        have.push((tr("Use the key kept on this machine", &[]), mine.clone()));
+        have.push((tr("Use the key saved on this machine", &[]), mine.clone()));
     }
     if !env.is_empty() && env != mine {
         have.push((tr("Use the key in {env}", &[("env", &b.env)]), env));
@@ -156,7 +157,7 @@ pub fn key_for(kind: &str, optional: bool) -> Result<Option<String>, SettingsErr
     let typed = loop {
         let typed = ask_key(&tr("{provider} API key: ", &[("provider", &title)]), optional);
         if typed.is_empty() && !optional {
-            say(&tr("Nothing given; nothing changed", &[]));
+            say(&tr("Nothing entered; no changes made", &[]));
             return Ok(None);
         }
         if typed.is_empty() || takes(kind, &typed)? {
@@ -223,7 +224,7 @@ pub fn api(kind: &str, model: &str, ask_here: bool, again: bool) -> Chosen {
 /// (asked again until it is one); None when nothing is typed.
 fn price_of(prompt: &str, model: &str) -> Option<f64> {
     loop {
-        let typed = ask(prompt, &tr("What {model} costs; Enter to give up", &[("model", model)]));
+        let typed = ask(prompt, &tr("Prices for {model}; press Enter to cancel", &[("model", model)]));
         if typed.is_empty() {
             return None;
         }
@@ -237,7 +238,7 @@ fn price_of(prompt: &str, model: &str) -> Option<f64> {
 
 /// A paid API's model Kalino has no prices for: ask the user its input and output price per million tokens and keep
 /// them in the price file (the other entries there stay). When the user gives up (nothing typed), or the file cannot
-/// be written, they hear that its spending is counted at the highest prices; the model is used either way.
+/// be written, they hear whose prices its spending is counted at (spend's stand_in); the model is used either way.
 fn ask_prices(model: &str) {
     for problem in user_prices().1 {
         say(&problem);
@@ -255,7 +256,7 @@ fn ask_prices(model: &str) {
     }
     let file = places::prices_file().display().to_string();
     match keep_prices(model, prices[0], prices[1]) {
-        Ok(()) => say(&tr("Prices of {model} kept in {file}", &[("model", model), ("file", &file)])),
+        Ok(()) => say(&tr("Prices of {model} saved in {file}", &[("model", model), ("file", &file)])),
         Err(error) => {
             say(&tr("Cannot keep the prices in {file}: {error}", &[("file", &file), ("error", &error)]));
             say(&unpriced_line(model));
@@ -281,7 +282,7 @@ fn listed_model(kind: &str, cfg: &Cfg) -> Result<String, SettingsError> {
 /// serves hundreds) typed, and asked again with the ones like it until it is one of them; typed when there are none.
 /// Empty when the user leaves.
 pub fn model_of(names: &[String], at: usize) -> String {
-    let (typed, about) = (tr("Model: ", &[]), tr("Its name as the API knows it; Enter to leave", &[]));
+    let (typed, about) = (tr("Model: ", &[]), tr("The model name as the API lists it; press Enter to cancel", &[]));
     if names.is_empty() {
         return ask(&typed, &about);
     }
@@ -299,7 +300,7 @@ pub fn model_of(names: &[String], at: usize) -> String {
         }
         let like: Vec<&str> = names.iter().filter(|m| m.to_lowercase().contains(&got.to_lowercase())).take(8)
             .map(String::as_str).collect();
-        let like = if like.is_empty() { String::new() } else { tr("; some like it: {names}", &[("names", &like.join(", "))]) };
+        let like = if like.is_empty() { String::new() } else { tr("; similar names: {names}", &[("names", &like.join(", "))]) };
         say(&tr("No model is named {name}{like}", &[("name", &got), ("like", &like)]));
     }
 }
@@ -308,8 +309,8 @@ pub fn model_of(names: &[String], at: usize) -> String {
 /// be copied where no browser opened.
 fn sign_in_page(url: &str) {
     screen::print("");
-    say(&tr("Sign in to ChatGPT in the browser, allow it, then come back here: this waits.", &[]));
-    note(&tr("No browser opened? Open this address yourself:", &[]));
+    say(&tr("Sign in to ChatGPT in the browser, allow access, then return here. Waiting for sign-in.", &[]));
+    note(&tr("If no browser opened, open this address:", &[]));
     screen::print(url);
     screen::print("");
 }
@@ -340,8 +341,12 @@ pub fn plan_sign_in(store: &Path, port: u16, open_browser: bool) -> bool {
     let field = |k: &str| grant.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let who = if field("email").is_empty() { field("sub") } else { field("email") };
     let at = store.display().to_string();
-    say(&tr("{signed}, kept in {store}", &[("signed", &signed_in_line(&who)), ("store", &at)]));
+    say(&tr("{signed}, saved in {store}", &[("signed", &signed_in_line(&who)), ("store", &at)]));
     if !plan_granted(&grant) {
+        // an account with no plan is kept no more, as in the window: another account signs in
+        if let Err(why) = crate::providers::sign_out(&providers_file(), store) {
+            say(&why.0);
+        }
         say(&no_plan_line());
         return false;
     }
@@ -366,7 +371,7 @@ pub fn plan(kind: &str, model: &str, port: u16, open_browser: bool, ask_here: bo
     let names = match plan_models(&plan_store).map_err(|e| *e) {
         Ok(names) => names,
         Err(e @ kalino_models::reply::Error::Plan { .. }) => {
-            say(&tr("The plan says no: {why}", &[("why", &e.to_string())]));
+            say(&tr("The plan does not allow this: {why}", &[("why", &e.to_string())]));
             return Ok(None);
         }
         Err(kalino_models::reply::Error::SignIn(why)) => {
@@ -511,13 +516,14 @@ pub fn server() -> Chosen {
 /// A server at the address the user types, with the key it asks for if any, as servers() gives each.
 fn typed_server() -> Option<Found> {
     loop {
-        let typed = ask(&tr("Server address: ", &[]), &tr("Such as {here} (this machine) or {there} (another one); Enter to \
-                                                         leave", &[("here", EXAMPLES[0]), ("there", EXAMPLES[1])]));
+        let typed = ask(&tr("Server address: ", &[]), &tr("For example {here} (this machine) or {there} (another \
+                                                         machine); press Enter to cancel",
+                                                         &[("here", EXAMPLES[0]), ("there", EXAMPLES[1])]));
         if typed.is_empty() {
             return None;
         }
         let url = address(&typed);
-        let key = ask_hidden(&tr("Its key: ", &[]), &tr("Only if it asks for one; not shown as you type, Enter for none", &[]));
+        let key = ask_hidden(&tr("Its key: ", &[]), &tr("Only if required; hidden as you type, press Enter for none", &[]));
         let stray = wrong("key", &key);
         if !stray.is_empty() {
             say(&stray);
@@ -528,7 +534,7 @@ fn typed_server() -> Option<Found> {
             let kind = kind.to_string();
             return Some((url, kind, key, ranked(&found.iter().map(|(_, m, _)| m.clone()).collect::<Vec<_>>())));
         }
-        say(&tr("No model answers at {url}: is the server up, and the key right?", &[("url", &url)]));
+        say(&tr("No model responded at {url}: check that the server is running and the key is correct", &[("url", &url)]));
     }
 }
 
@@ -540,7 +546,7 @@ pub fn serve_hint() {
     let Some(gpu) = gpu.filter(|_| !ways.is_empty()) else { return };
     say("");
     let shared = if gpu.shared { tr(", shared with the CPU", &[]) } else { String::new() };
-    say(&tr("This machine's {gpu} ({gib}{shared}) can serve Qwen4-35B-A3B itself; start it, then run kalino:",
+    say(&tr("This machine's {gpu} ({gib}{shared}) can run Qwen4-35B-A3B; start it, then run kalino:",
             &[("gpu", &gpu.name), ("gib", &format!("{:.0}G", gpu.gib)), ("shared", &shared)]));
     let room = screen::columns().saturating_sub(INDENT.len() + 7);
     for s in ways {
@@ -584,9 +590,9 @@ pub fn for_good(kind: &str, cfg: &Cfg) -> Result<String, SettingsError> {
 
 /// Said when there is no model and no terminal to pick one in: the commands that give one.
 pub fn no_model() {
-    say(&tr("No model yet: run kalino login in a terminal to pick one, or name it: kalino login deepseek (or claude, \
-             gemini, openai) with your key, kalino login chatgpt for a ChatGPT plan, or kalino --server http://…/v1 for \
-             a model server of your own", &[]));
+    say(&tr("No model selected: run kalino login in a terminal to choose one, or name it: kalino login deepseek (or \
+             claude, gemini, openai) with your key, kalino login chatgpt for a ChatGPT plan, or kalino --server \
+             http://…/v1 for a model server of your own", &[]));
     serve_hint();
 }
 
@@ -631,7 +637,7 @@ pub fn name_for(url: &str, taken: &[String]) -> String {
 /// in the settings file's providers section (as one written there by hand), its key in the keys' own file.
 pub fn add_api() -> Chosen {
     let url = loop {                    // one that is no address (another scheme, no host) is said, and asked again
-        let typed = ask(&tr("API address: ", &[]), &tr("Such as {example}; Enter to leave", &[("example", EXAMPLE_API)]));
+        let typed = ask(&tr("API address: ", &[]), &tr("For example {example}; press Enter to cancel", &[("example", EXAMPLE_API)]));
         if typed.is_empty() {
             return Ok(None);
         }
@@ -659,7 +665,7 @@ pub fn add_api() -> Chosen {
     define(&name, json!({"name": host, "base_url": url}), &store())?;
     keep(&name, &Map::from_iter([("key".to_string(), json!(key)), ("model".to_string(), json!(model))]), false, &store(),
          &say_kept)?;
-    say(&tr("Kept as {name} in {file}. It bills you itself, with no cap here; to have one, write its prices there",
+    say(&tr("Saved as {name} in {file}. It bills you directly and no cap applies here; to set one, add its prices there",
             &[("name", &name), ("file", &store().display().to_string())]));
     Ok(Some((name.clone(), saved(&name, &store())?)))
 }
@@ -688,7 +694,7 @@ fn api_line(kind: &str) -> Result<Choice, SettingsError> {
     let b = provider(kind, &store())?.unwrap_or_else(|| panic!("no provider {kind}"));
     let model = value(&saved(kind, &store())?, "model");
     let has = if !value(&kept(kind, &store())?, "key").is_empty() {
-        tr("key kept", &[])
+        tr("key saved", &[])
     } else if !env_key(kind, &store())?.is_empty() {
         tr("key from {env}", &[("env", &b.env)])
     } else {
@@ -735,6 +741,44 @@ pub fn setup() -> Chosen {
         }
     };
     for_group(groups[g], &kinds[i])
+}
+
+/// How the user is heard, picked in this terminal: on this computer (where the arrow starts, with what it still has
+/// to fetch), or a speech API with what it needs that is not kept yet (its app id, its key, not shown as typed); kept
+/// as the way in use. None when the user leaves, or gives nothing for what the API needs.
+pub fn hearing() -> Result<Option<String>, SettingsError> {
+    let ways = speech_providers();
+    let now = hearing_of(&store())?;
+    let options: Vec<Choice> = ways.iter()
+        .map(|(k, b)| Choice::from((tr(&b.title, &[]), if *k == LOCAL { crate::hearing::still_to_fetch() } else { sent_to(k) })))
+        .collect();
+    let at = ways.iter().position(|(k, _)| *k == now).unwrap_or(0);
+    let Some(i) = pick(&tr("Select speech recognition:", &[]), &options, at) else { return Ok(None) };
+    let (kind, b) = &ways[i];
+    let (title, have) = (tr(&b.title, &[]), saved(kind, &store())?);
+    let mut values = Cfg::new();
+    // a field not kept yet, or kept with what it cannot take (an address that is no ws:// one)
+    for f in b.fields.iter().filter(|f| value(&have, f.name).is_empty()
+                                          || !address_wrong(kind, f.name, &value(&have, f.name)).is_empty()) {
+        let prompt = format!("{title} {}: ", tr(f.title, &[]));
+        let typed = loop {
+            let typed = if f.secret { ask_key(&prompt, false) } else { ask(&prompt, "").trim().to_string() };
+            match address_wrong(kind, f.name, &typed) {
+                why if why.is_empty() => break typed,
+                why => say(&why),                            // asked again
+            }
+        };
+        if typed.is_empty() {
+            if f.optional {
+                continue;                                    // Volcengine's App ID, which a newer key needs not
+            }
+            say(&tr("Nothing entered; no changes made", &[]));
+            return Ok(None);
+        }
+        values.insert(f.name.to_string(), json!(typed));
+    }
+    keep(kind, &values, true, &store(), &say_kept)?;
+    Ok(Some(kind.to_string()))
 }
 
 /// Every kind kalino login can be named: the ChatGPT plan, the APIs (those the user defined too) and a server.

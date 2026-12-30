@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 kalino-agent-core = { path = "../../crates/agent" }
 serde_json = "1"
-x11rb = { version = "0.13.2", features = ["xtest", "xinput", "damage", "xfixes", "shape", "composite"] }
+x11rb = { version = "0.13.2", features = ["xtest", "xinput", "damage", "xfixes", "shape", "composite", "randr"] }
 xkeysym = "0.2"
 zbus = "5"
 signal-hook = "0.3"

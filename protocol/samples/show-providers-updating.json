@@ -2,7 +2,7 @@
  "providers": {
   "use": "deepseek",
   "name": "DeepSeek deepseek-flash",
-  "note": "Updating Kalino to 0.2.4…",
+  "note": "Updating Kalino to 0.3.0…",
   "tone": "wait",
   "account": {
    "signed_in": false,
@@ -223,7 +223,7 @@
    }
   ],
   "update": {
-   "version": "0.2.4",
+   "version": "0.3.0",
    "busy": true
   }
  }
