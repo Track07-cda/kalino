@@ -37,9 +37,9 @@ use kalino_base::protocol::{
     Element, Event, Executed, Json, Num, Observation, Observed, Overlay, Plan, Planned, Screen, Settled, Show, Start, Step,
     TalkChecked, Timer, Typed, YesChecked, CHANGED_UNDER, NAMED_GONE, NAMED_NOWHERE, NAMED_UNREAD, OFF_SCREEN, RAN_IN_PART,
 };
-use kalino_base::protocol::{named_as, waited, window_at, Began, Window, NAMED_COVERED, NO_TARGET};
+use kalino_base::protocol::{named_as, not_known, waited, window_at, Began, Window, NAMED_COVERED, NO_TARGET};
 use kalino_base::protocol::{APP_CHANGED, CAME, CONTROL, NOT_COME, NO_CONTROL, REF, ROLE, UNTIL};
-use kalino_desktop::drive::{Desktop, STALE};
+use kalino_desktop::drive::{Desktop, INPUT_UNCERTAIN, STALE};
 use kalino_judge::aim::{aim, found, found_in_window, other_than, reads_as, Found, Reading, REACH, REACH_BUDGET,
                         WINDOW_BUDGET};
 use kalino_judge::gate::{admit, GateState};
@@ -49,6 +49,7 @@ use kalino_judge::watch;
 use kalino_models::systemone::SystemOne;
 use kalino_planner::brief::{role_words, Failed, Planner};
 use kalino_wire::action::PRESSES;
+use kalino_wire::wire::CHECK_INPUT;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -1799,12 +1800,20 @@ impl Shared {
                 *lock(&self.sent) = sent;
             }
         } else {
-            if n > 0 {
+            let uncertain = status == INPUT_UNCERTAIN;
+            if uncertain {
+                status = "failed".into();
+                let why = format!("{CHECK_INPUT} {reason}");
+                reason = not_known(n, 1, parts.len(), &why);
+            } else if n > 0 {
                 reason = RAN_IN_PART.replace("{n}", &n.to_string()).replace("{all}", &parts.len().to_string())
                     .replace("{why}", &reason);
             }
             for up in held.iter().rev() {
                 if let Err(ex) = desk(|| self.desktop.execute(up, false)) {
+                    if uncertain {
+                        continue;  // preserve the uncertain write and still try to release the other keys
+                    }
                     return ("failed".into(), ex.to_string(), None);     // as Python's: letting go failed, and that is why
                 }
             }
@@ -3201,4 +3210,47 @@ impl Live {
             _ => tr("No live input. Restart the request in the terminal.", &[]),
         }
     }
+}
+
+#[test]
+fn uncertain_input_stops_the_batch_before_enter() {
+    use kalino_base::protocol::not_known_of;
+    use kalino_desktop::drive::{done, Outcome, Trouble as DesktopError};
+    use kalino_planner::brief::Call;
+
+    struct Fake(Mutex<Vec<String>>);
+    impl Desktop for Fake {
+        fn observe(&self, _: &str, _: f64) -> Result<Observation, DesktopError> { unreachable!() }
+        fn focused_id(&self) -> Result<String, DesktopError> { Ok("window".into()) }
+        fn serves(&self, name: &str) -> bool { name == "execute_look" }
+        fn execute(&self, a: &Action, _: bool) -> Result<Outcome, DesktopError> {
+            lock(&self.0).push(a.kind.clone());
+            Ok(if a.kind == "type" { (INPUT_UNCERTAIN.into(), "Unconfirmed.".into()) } else { done() })
+        }
+    }
+    impl Planner for Fake {
+        fn plan(&self, _: &Plan) -> Result<Decision, Failed> { unreachable!() }
+        fn calls(&self) -> Vec<Call> { vec![] }
+    }
+
+    let fake = Arc::new(Fake(Mutex::default()));
+    let core = Core::new("", CoreConfig::default(), None);
+    let trace = Path::new(if cfg!(windows) { "NUL" } else { "/dev/null" });
+    let setup = Setup { look: true, ..Setup::default() };
+    let live = Live::new(fake.clone(), fake.clone(), Box::new(core), trace, setup).unwrap();
+    let mut a = Action { kind: "type".into(), window: "window".into(), expires_at: Num::Int(60), version: -1,
+                         ..Action::default() };
+    let (status, reason, _) = live.s.run_action(&a, None, 0, false, None);
+    assert_eq!(status, "failed");
+    assert!(matches!(not_known_of(&reason), Some((0, 1, 1, _))));
+    assert!(reason.contains("Do not repeat"));
+    assert_eq!(*lock(&fake.0), ["type"]);
+    lock(&fake.0).clear();
+    a.kind = "seq".into();
+    a.args.insert("steps".into(), json!([{"kind":"keys","args":{"combo":"home"}}, {"kind":"type"},
+                                         {"kind":"keys","args":{"combo":"return"}}]));
+    let (status, reason, _) = live.s.run_action(&a, None, 0, false, None);
+    assert_eq!(status, "failed");
+    assert!(matches!(not_known_of(&reason), Some((1, 1, 3, _))));
+    assert_eq!(*lock(&fake.0), ["keys", "type"]);
 }

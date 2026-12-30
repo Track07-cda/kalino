@@ -20,7 +20,7 @@
 //! Closed, it costs the agent nothing however the screen changes (a video, a blinking caret): the agent takes no
 //! picture; opened again, it starts from every square.
 
-use crate::drive::{done, failed, unbase64, Controls, Desktop, Notes, Outcome, Trouble, STALE};
+use crate::drive::{done, failed, unbase64, Controls, Desktop, Notes, Outcome, Trouble, INPUT_UNCERTAIN, STALE};
 use crate::link::{exactly, object, Ender, Fault, Link};
 use kalino_base::frames::{jpeg_bytes, png_bytes, Canvas};
 use kalino_base::lexicon::caption;
@@ -568,12 +568,21 @@ fn error(d: &Json) -> String {
 }
 
 /// How an action the agent ran went: done, saying how far a scroll it cut short went (SCROLLED); or failed, and why;
-/// or, where the control its target named is one the agent no longer knows, STALE, nothing done.
+/// STALE when the agent no longer knows its target, or INPUT_UNCERTAIN when typing may have taken effect.
 fn outcome(a: &Action, d: &Json) -> Outcome {
     if !ok(d) && d.get(STALE).is_some_and(py::truthy) {
         return (STALE.into(), error(d));
     }
     if !ok(d) {
+        // Recognize the agent's explicit marker before failed() truncates long messages. Never infer
+        // uncertainty from the wording of an ordinary error or from text quoted inside one.
+        if a.kind == "type" && d.get("ok") == Some(&Value::Bool(false)) {
+            let msg = d.get("error").and_then(Value::as_str).unwrap_or("");
+            let detail = msg.strip_prefix(INPUT_UNCERTAIN).and_then(|s| s.strip_prefix(": "));
+            if let Some(why) = detail.filter(|s| !s.trim().is_empty()) {
+                return (INPUT_UNCERTAIN.into(), failed(why).1);
+            }
+        }
         return failed(&error(d));
     }
     let Some(went) = wire::number(d.get(SCROLLED)).map(|n| n as i64) else { return done() };
@@ -581,6 +590,23 @@ fn outcome(a: &Action, d: &Json) -> Outcome {
         .filter_map(|(_, args)| wire::number(args.get("amount")).map(|n| n as i64))
         .filter(|n| notches(*n) != *n).last();
     ("done".into(), scrolled(went, asked.unwrap_or(went)))
+}
+
+#[test]
+fn uncertain_input_only_for_an_explicit_type_error() {
+    let outcome_of = |kind: &str, reply: Value| {
+        outcome(&Action { kind: kind.into(), ..Action::default() }, reply.as_object().unwrap())
+    };
+    let reply = json!({"ok": false, "error": "input_uncertain: verification timed out"});
+    assert_eq!(outcome_of("type", reply.clone()), (INPUT_UNCERTAIN.into(), "verification timed out".into()));
+    assert_eq!(outcome_of("keys", reply).0, "failed");
+    assert_eq!(outcome_of("type", json!({"ok": false, "stale": true, "error": "input_uncertain: ignored"})).0, STALE);
+    assert_eq!(outcome_of("type", json!({"ok": true, "error": "input_uncertain: ignored"})), done());
+    for msg in ["input_uncertain", "input_uncertain: ", "other: input_uncertain: quoted"] {
+        assert_eq!(outcome_of("type", json!({"ok": false, "error": msg})), failed(msg));
+    }
+    let long = format!("input_uncertain: {}", "中".repeat(310));
+    assert_eq!(outcome_of("type", json!({"ok": false, "error": long})), (INPUT_UNCERTAIN.into(), "中".repeat(300)));
 }
 
 impl AgentDesktop {

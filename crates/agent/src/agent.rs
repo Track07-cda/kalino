@@ -135,7 +135,7 @@ impl PictureAsk {
 type Answer = (Json, Option<Vec<u8>>);
 
 pub struct Agent {
-    desktop: Arc<dyn Desktop>,
+    pub(crate) desktop: Arc<dyn Desktop>,
     pub hand: Hand,
     pub ear: Ear,
     /// How loud the microphone is, for Kalino's mark to move with.
@@ -179,6 +179,11 @@ impl Agent {
             }
         }));
         a
+    }
+
+    pub fn stop_action(&self) {
+        self.desktop.interrupt();
+        self.hand.escaped(monotonic());
     }
 
     fn changed(&self) {
@@ -228,7 +233,8 @@ impl Agent {
     fn routes(&self) -> Vec<&'static str> {
         let controls: &[&str] = if self.desktop.reads_controls() { &CONTROL_ROUTES } else { &[] };
         let list: &[&str] = if self.desktop.reads_elements() { &[route::ELEMENTS] } else { &[] };
-        ROUTES.iter().chain(controls).chain(list).copied().collect()
+        ROUTES.iter().chain(controls).chain(list).copied()
+            .filter(|r| *r != route::USER || self.desktop.monitors_hand()).collect()
     }
 
     fn route(self: &Arc<Self>, req: Request) -> Result<Response, Error> {
@@ -281,6 +287,7 @@ impl Agent {
                 };
                 Response::ok(json!({"window": window, "app": app}))
             }
+            route::USER if !self.desktop.monitors_hand() => not_found(),
             route::USER => Response::ok(Value::Object(self.hand.wait(after(&req), HELD))),
             route::ESC => Response::ok(Value::Object(self.hand.wait_escapes(after(&req), HELD))),
             route::HEALTH => {
@@ -543,11 +550,19 @@ impl Agent {
         }
     }
 
-    /// Run an action's steps in order: a wait inside a seq is a pause.
     /// Run an action's steps in order, the user's hand or keys stopping them (check_input), and an action whose keys
     /// are for a window (Action.window) only with that window in front: else nothing more of it runs (window_changed;
     /// a window that came up between the host's look and the keys, the review of 12-25).
     fn perform(&self, a: &Action, generation: u64) -> Result<(), Error> {
+        let result = self.steps(a, generation);
+        // A failed focus check or wait can leave a previous step holding a modifier.
+        if result.is_err() {
+            self.desktop.interrupt();
+        }
+        result
+    }
+
+    fn steps(&self, a: &Action, generation: u64) -> Result<(), Error> {
         for step in a.steps() {
             self.desktop.check_input(generation)?;
             if !a.window.is_empty() {

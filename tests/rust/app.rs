@@ -91,6 +91,29 @@ fn the_conversations_first_line_opens_the_window() {
 }
 
 #[test]
+fn a_background_chat_is_available_when_the_user_opens_the_window() {
+    let w = window();
+    let line = json!({"chat": {"who": "user", "text": "open the mail"}});
+    w.app.update(&object(line.clone()));
+    w.app.update(&config(false));
+    assert!(!w.app.shown() && !w.agent.ear.always());
+    assert!(!w.commands().iter().any(|c| c.contains_key("show")));
+    w.app.happened(Happened::Menu(item::SHOW.into()));
+    assert!(w.commands().contains(&window::show(Layout::Panel)));
+    w.app.happened(Happened::Loaded);
+    assert!(w.page().contains(&line));
+    w.app.minimize();
+    assert!(!w.app.shown());
+    w.app.happened(Happened::Focused(true));
+    assert!(w.app.shown());
+    w.app.happened(Happened::Focused(false));
+    assert!(w.app.shown(), "switching focus does not hide a window");
+    w.agent.hand.hearing();
+    w.app.quit();
+    assert_eq!(w.agent.hand.wait_escapes(0, 0.0)["escapes"], json!(0));
+}
+
+#[test]
 fn the_pages_host_events_are_done_here_and_its_other_events_go_to_the_core() {
     let w = window();
     w.sent(&sample("host-layout"));

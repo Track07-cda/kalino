@@ -10,6 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub trait Desktop: Send + Sync {
+    /// The native Kalino window gained or lost keyboard focus.
+    fn window_focused(&self, _focused: bool) {}
+    /// Stop an in-progress gesture or key sequence directly when the user presses Stop.
+    fn interrupt(&self) {}
+    /// Whether the agent can report the user's physical input independently of its own.
+    fn monitors_hand(&self) -> bool { true }
     /// Platforms with an input monitor invalidate actions on takeover until a fresh observation.
     fn generation(&self) -> u64 { 0 }
     fn observed(&self, _generation: u64) {}
