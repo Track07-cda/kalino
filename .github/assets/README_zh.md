@@ -29,7 +29,7 @@
 
 ## 🔥 动态
 
-- 🎉 **2026-12-31** 我们发布了 [Kalino 0.2.4](https://github.com/anycua/kalino/releases/tag/v0.2.4)，新增 Intel Mac（预览）、OpenAI 和 Gemini 语音识别，发送、删除、付款前的确认更稳妥，速度更快，操作更准。
+- 🎉 **2026-12-31** 我们发布了 [Kalino 0.2.5](https://github.com/anycua/kalino/releases/tag/v0.2.5)，新增屏幕顶部的灵动岛、Windows 应用窗口、Intel Mac 与 GNOME Wayland（预览）、多屏支持和云端语音识别。
 - 🎉 **2026-12-28** 我们发布了 [Kalino 0.2.2](https://github.com/anycua/kalino/releases/tag/v0.2.2)，macOS 和 Linux 新增了窗口版，并优化了工程细节，速度更快，操作更准。
 - 🏆 **2026-12-27** Kalino 在 [SkyBench](https://0xtigerclaw.github.io/skybench/) 的 macOS 和 Linux 榜单上都拿下 Skydive 开源平替第一！🎉
 - 🎉 **2026-12-25** 我们发布了 [Kalino 0.2.1](https://github.com/anycua/kalino/releases/tag/v0.2.1)，速度更快，操作更准，一次能连续执行更多步骤。

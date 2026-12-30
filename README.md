@@ -29,7 +29,7 @@
 
 ## 🔥 News
 
-- 🎉 **2026-12-31** We released [Kalino 0.2.4](https://github.com/anycua/kalino/releases/tag/v0.2.4), with Intel Macs (preview), speech recognition by OpenAI and Gemini, and safer sending, deleting and paying. It's faster and more accurate.
+- 🎉 **2026-12-31** We released [Kalino 0.2.5](https://github.com/anycua/kalino/releases/tag/v0.2.5), with an island at the top of the screen, the app window on Windows, Intel Macs and GNOME on Wayland as previews, several displays, and cloud speech recognition.
 - 🎉 **2026-12-28** We released [Kalino 0.2.2](https://github.com/anycua/kalino/releases/tag/v0.2.2), with an app window on macOS and Linux and refined engineering. It's faster and more accurate.
 - 🏆 **2026-12-27** Kalino ranks #1 among open-source Skydive alternatives on both macOS and Linux in [SkyBench](https://0xtigerclaw.github.io/skybench/)! 🎉
 - 🎉 **2026-12-25** We released [Kalino 0.2.1](https://github.com/anycua/kalino/releases/tag/v0.2.1). It's faster, more accurate, and can run longer sequences of steps in one go.

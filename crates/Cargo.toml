@@ -16,7 +16,7 @@ default-members = ["wire", "voice", "agent", "base", "desktop", "models", "judge
 # reports it. The agents' crates and the ears' have none of their own; the voice reads this one (crates/voice/build.rs),
 # for kalino-hear --version and the folder ONNX Runtime is unpacked into.
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 
 # A debug build (the tests') with its dependencies optimized: decoding and encoding pictures in them is many times
 # faster, and the crates' own code stays as the debugger reads it. The dependencies build once more, then not again.

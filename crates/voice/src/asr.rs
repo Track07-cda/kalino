@@ -416,7 +416,7 @@ impl Spoken {
         let x: Vec<f32> = self.pcm.lock().unwrap().iter().map(|&s| s as f32 / 32768.0).collect();
         self.decoded.store(x.len(), Ordering::SeqCst);
         if x.len() < N_FFT {
-            return Ok(if last { self.model.text(&st.draft) } else { String::new() });
+            return Ok(if last { self.model.text(self.words_of(&st.draft)) } else { String::new() });
         }
         self.decoding(&mut st, &x, last, &stop).map_err(|e| if self.voided(n) { Failed::Cancelled } else { Failed::Error(e) })
     }
@@ -449,19 +449,21 @@ impl Spoken {
         rows.truncate(kept + 1);
         let mut next = argmax(rows.last().unwrap());
         let t = m.tokens;
-        while next != t.im_end && next != t.eot && out.len() < most && recited(&m.text(&out), &self.words).is_empty() {
+        while next != t.im_end && next != t.eot && out.len() < most
+            && recited(&m.text(self.words_of(&out)), &self.words).is_empty() {
             out.push(next);
             let row = m.run(&[next], None, &mut st.kv, at + out.len() - 1, 0, Some(stop))?;
             next = argmax(&row);
             rows.push(row);
         }
-        let text = m.text(&out);
+        let start = self.words_start(&out);
+        let text = m.text(&out[start..]);
         let cut = recited(&text, &self.words);
         let mut tail = String::new();
         if let (Some(first), Some(end)) = (cut.first(), cut.last()) {
             // the context recited: the tokens before it stay, the rest goes
             let mut kept = out.len();
-            while kept > 0 && m.text(&out[..kept]).len() > first.0 {
+            while kept > start && m.text(&out[start..kept]).len() > first.0 {
                 kept -= 1;
             }
             if last {
@@ -473,9 +475,25 @@ impl Spoken {
         if last && !self.hot.is_empty() {
             out = self.hotwords(st, out, &rows, at, stop)?;
         }
-        let text = if cut.is_empty() { m.text(&out) } else { unrecited(&(m.text(&out) + &tail), &self.words) };
+        let heard = m.text(self.words_of(&out));
+        let text = if cut.is_empty() { heard } else { unrecited(&(heard + &tail), &self.words) };
         st.draft = out;
         Ok(text)
+    }
+
+    /// Where the words heard begin in `out`: past the language the model names itself ("language English" and
+    /// asr_text) where it was told none; its end until it has named it.
+    fn words_start(&self, out: &[u32]) -> usize {
+        let tag = self.model.tokens.asr_text;
+        if self.answer.last() == Some(&tag) {
+            return 0;
+        }
+        out.iter().position(|&id| id == tag).map_or(out.len(), |k| k + 1)
+    }
+
+    /// The tokens of the words heard in `out` (words_start).
+    fn words_of<'a>(&self, out: &'a [u32]) -> &'a [u32] {
+        &out[self.words_start(out)..]
     }
 
     /// The encoder's output for audio x, (1, tokens, 1024).
@@ -534,7 +552,7 @@ impl Spoken {
         let m = &*self.model;
         let known: Vec<String> = self.hot.iter().map(|(w, _)| letters(w)).collect();
         let mut tried: BTreeMap<usize, Vec<(&str, &[u32])>> = BTreeMap::new();
-        for k in 0..out.len() {
+        for k in self.words_start(&out)..out.len() {
             for (word, h) in &self.hot {
                 let here = out.get(k..k + h.len()) == Some(h.as_slice());
                 if !here && rows[k][h[0] as usize] >= rows[k][out[k] as usize] - HOT_MARGIN {
