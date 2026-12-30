@@ -1,6 +1,8 @@
 //! Linux X11 and Wayland adapters for Kalino's desktop protocol.
 mod screen;
 mod wayland;
+#[cfg(test)]
+mod test_bus;
 mod audio;
 mod access;
 mod keymap;

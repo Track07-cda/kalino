@@ -1,12 +1,8 @@
 //! Exercise the wire types, including the portal's asynchronous Request.Response and FD transfer,
 //! without connecting to the login session, asking for permissions, or sending real input.
 use super::*;
-use std::{
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
-    thread,
-    time::Instant,
-};
+use crate::test_bus::{private_bus, Bus};
+use std::{thread, time::Instant};
 use zbus::{blocking::MessageIterator, message::Type, zvariant::Fd};
 
 const SESSION: &str = "/org/freedesktop/portal/desktop/session/mock/kalino";
@@ -58,15 +54,6 @@ fn allowing_multiple_monitors_still_accepts_a_single_selection_in_both_modes() {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].node, 42);
         assert_eq!(selected[0].separate_position, separate.then_some((-1600, 50)));
-    }
-}
-
-struct Bus(Child);
-
-impl Drop for Bus {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 
@@ -281,17 +268,6 @@ fn serve(server: Connection, calls: MessageIterator, case: Case) {
         }
     }
     panic!("mock bus disconnected during the session");
-}
-
-fn private_bus() -> Result<(Bus, String)> {
-    let mut bus = Bus(Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1", "--address=unix:tmpdir=/tmp"])
-        .stdout(Stdio::piped())
-        .spawn()?);
-    let mut address = String::new();
-    BufReader::new(bus.0.stdout.take().unwrap()).read_line(&mut address)?;
-    assert!(address.starts_with("unix:"));
-    Ok((bus, address))
 }
 
 fn revoke(server: &Connection, client: &Connection, path: &str, portal: &Portal) -> Result<()> {

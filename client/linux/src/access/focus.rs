@@ -30,11 +30,18 @@ const MAX_KEY_TARGETS: usize = 8;
 
 pub(super) type Probe<T> = Result<T, &'static str>;
 
+#[derive(Clone, Copy)]
+enum FocusSource {
+    Collection,
+    Tree,
+}
+
 /// A target discovered on the accessibility bus. Pin the connection too: a
 /// replacement bus could reuse the same object paths for another application.
 pub(crate) struct Focus {
     window: Window,
     field: Node,
+    source: FocusSource,
     toolkit: Toolkit,
     strict: bool,
 }
@@ -42,7 +49,22 @@ pub(crate) struct Focus {
 impl Focus {
     /// Don't follow focus to another field during a run, even in the same window.
     fn check(&self) -> Probe<u64> {
-        self.inspect(self.strict)
+        let state = self.inspect(self.strict)?;
+        self.check_unique()?;
+        Ok(state)
+    }
+
+    // Recheck the same source without discovery retries. A stale FOCUSED bit on
+    // the original node cannot tell us that a second field took the keyboard.
+    fn check_unique(&self) -> Probe<()> {
+        let dbus = Dbus(&self.window.session.conn);
+        let top = &self.window.top;
+        let current = match self.source {
+            FocusSource::Collection => dbus.matches(top).map_err(|_| "cannot recheck focus")?,
+            FocusSource::Tree => dbus.tree_focus(top, Instant::now() + TIMEOUT * 3)?,
+        };
+        same_focus(std::slice::from_ref(&self.field), &current, |n| n)?;
+        self.window.check()
     }
 
     fn inspect(&self, require_attributes: bool) -> Probe<u64> {
@@ -84,7 +106,7 @@ impl Focus {
             count,
             selections,
         )?;
-        self.window.check()?;
+        self.check_unique()?;
         Ok((caret, count))
     }
 
@@ -167,6 +189,13 @@ fn navigation_confirmed(state: u64, before: Option<i32>, after: Option<i32>) -> 
     state & FOCUSED == 0 || (state & MULTI_LINE != 0 && matches!((before, after), (Some(a), Some(b)) if a != b))
 }
 
+fn same_focus<T>(pinned: &[T], current: &[Node], node: impl Fn(&T) -> &Node) -> Probe<()> {
+    if current.len() != pinned.len() || pinned.iter().any(|t| !current.contains(node(t))) {
+        return Err("window_changed: focused controls changed");
+    }
+    Ok(())
+}
+
 /// Compare the complete set before inspecting each member. A protected
 /// candidate must veto the operation even if we already saw a writable one.
 fn check_candidates<T>(
@@ -175,9 +204,7 @@ fn check_candidates<T>(
     node: impl Fn(&T) -> &Node,
     inspect: impl Fn(&T) -> Probe<u64>,
 ) -> Probe<()> {
-    if current.len() != pinned.len() || pinned.iter().any(|t| !current.contains(node(t))) {
-        return Err("window_changed: focused controls changed");
-    }
+    same_focus(pinned, current, node)?;
     let mut editable = false;
     for target in pinned {
         let state = inspect(target)?;
@@ -332,13 +359,15 @@ impl Dbus<'_> {
             .call("GetMatches", &(rule, 1u32, MAX_KEY_TARGETS as i32 + 1, true))
     }
 
-    fn focused_fields(&self, window: &Node, direct: bool) -> Probe<Option<Vec<Node>>> {
+    fn focused_fields(&self, window: &Node, direct: bool) -> Probe<Option<(FocusSource, Vec<Node>)>> {
         let until = Instant::now() + TIMEOUT * 3;
         // A browser can initially publish only its frame. Asking about embedded
         // documents (GetRelationSet) may populate the tree asynchronously. Still
         // query the whole window since the address bar can also have focus.
         match self.matches(window) {
-            Ok(nodes) if !nodes.is_empty() => return candidates(window, nodes, direct).map(Some),
+            Ok(nodes) if !nodes.is_empty() => {
+                return candidates(window, nodes, direct).map(|v| Some((FocusSource::Collection, v)))
+            }
             Ok(_) if self.embeds(window).is_ok() => {
                 let field = loaded_focus(|| {
                     std::thread::sleep(Duration::from_millis(10));
@@ -362,8 +391,8 @@ impl Dbus<'_> {
                     }
                     Ok(Some(fields))
                 })?;
-                if field.is_some() {
-                    return Ok(field);
+                if let Some(fields) = field {
+                    return Ok(Some((FocusSource::Collection, fields)));
                 }
             }
             Err(ref e) if super::timed_out(e) => return Err("focus query timed out"),
@@ -371,6 +400,14 @@ impl Dbus<'_> {
         }
         // Some toolkits have no Collection support or return an empty list. Only
         // trust the fallback when we can examine the entire visible tree.
+        let found = self.tree_focus(window, until)?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        candidates(window, found, false).map(|v| Some((FocusSource::Tree, v)))
+    }
+
+    fn tree_focus(&self, window: &Node, until: Instant) -> Probe<Vec<Node>> {
         let mut pending = vec![window.clone()];
         let mut found = Vec::new();
         let mut left = OBJECTS;
@@ -404,10 +441,7 @@ impl Dbus<'_> {
         if Instant::now() >= until {
             return Err("focus tree timed out");
         }
-        if found.is_empty() {
-            return Ok(None);
-        }
-        candidates(window, found, false).map(Some)
+        Ok(found)
     }
 }
 
@@ -429,7 +463,7 @@ impl Session {
             return Err("window_changed: focus changed before typing");
         }
         let strict = strict_input();
-        let Some(fields) = dbus.focused_fields(top, direct && !strict)? else {
+        let Some((source, fields)) = dbus.focused_fields(top, direct && !strict)? else {
             current.check()?;
             return Ok(None);
         };
@@ -451,7 +485,7 @@ impl Session {
         };
         current.check()?;
         let targets =
-            fields.into_iter().map(|field| Focus { window: current.clone(), field, toolkit, strict }).collect();
+            fields.into_iter().map(|field| Focus { window: current.clone(), field, source, toolkit, strict }).collect();
         Ok(Some(KeyFocus(targets)))
     }
 
@@ -724,6 +758,84 @@ mod tests {
 
     fn node(name: &str) -> Node {
         (":1.5".into(), format!("/{}", name).try_into().unwrap())
+    }
+
+    #[test]
+    fn a_single_pinned_focus_must_remain_the_only_candidate() {
+        let (a, b) = (node("a"), node("b"));
+        let pinned = std::slice::from_ref(&a);
+        let check = |current: &[Node]| same_focus(pinned, current, |n| n);
+        assert!(check(pinned).is_ok());
+        for changed in [vec![b.clone()], vec![a.clone(), b], vec![]] {
+            assert!(check(&changed).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs dbus-daemon and permission to bind a private Unix socket"]
+    fn a_stale_focused_bit_cannot_authorize_another_key() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::test_bus::private_bus;
+        use std::sync::Mutex;
+        use zbus::{
+            blocking::{connection::Builder, MessageIterator},
+            message::Type,
+        };
+
+        let (_bus, address) = private_bus()?;
+        let connect = || Builder::address(address.trim()).unwrap().method_timeout(Duration::from_secs(2)).build();
+        let server = connect()?;
+        let session = Arc::new(Session::new(connect()?));
+        let name = server.unique_name().unwrap().to_string();
+        let at = |path| (name.clone(), node(path).1);
+        let (top, a, b) = (at("window"), at("a"), at("b"));
+        let (_, window) = session.choose(0, vec![(at("root"), top.clone())])?;
+        let matches = Arc::new(Mutex::new(vec![a.clone()]));
+        let fields = matches.clone();
+        let calls = MessageIterator::from(&server);
+        let mock = std::thread::spawn(move || {
+            for message in calls {
+                let Ok(message) = message else { break };
+                let header = message.header();
+                if header.message_type() != Type::MethodCall {
+                    continue;
+                }
+                let window = header.path().unwrap().as_str() == "/window";
+                // A keeps reporting FOCUSED even when only B is in the tree.
+                match header.member().unwrap().as_str() {
+                    "GetState" => server.reply(&header, &vec![if window { WINDOW } else { FIELD } as u32, 0]),
+                    "GetRole" => server.reply(&header, &79u32),
+                    "GetRoleName" => server.reply(&header, &"entry"),
+                    "GetAttributes" => server.reply(&header, &HashMap::<String, String>::new()),
+                    "GetChildren" if !window => server.reply(&header, &Vec::<Node>::new()),
+                    "GetChildren" | "GetMatches" => server.reply(&header, &*fields.lock().unwrap()),
+                    "Done" => {
+                        server.reply(&header, &()).unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected query: {other}"),
+                }
+                .unwrap();
+            }
+        });
+        for source in [FocusSource::Collection, FocusSource::Tree] {
+            let target = KeyFocus(vec![Focus {
+                window: window.clone(),
+                field: a.clone(),
+                source,
+                toolkit: Toolkit::Other,
+                strict: true,
+            }]);
+            for changed in [vec![b.clone()], vec![a.clone(), b.clone()], vec![]] {
+                *matches.lock().unwrap() = vec![a.clone()];
+                target.check_keys().unwrap();
+                *matches.lock().unwrap() = changed;
+                let err = target.check_keys().unwrap_err().to_string();
+                assert!(err.contains("focused controls changed"), "{err}");
+            }
+        }
+        session.conn.call_method(Some(name.as_str()), "/window", Some(ACC), "Done", &())?;
+        mock.join().unwrap();
+        Ok(())
     }
 
     #[test]
