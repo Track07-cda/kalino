@@ -7,7 +7,15 @@ use crate::rest::Redraws;
 use crate::wire::{unable, Error, Json};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A single /run request, including time in the agent queue and all of its steps.
+#[derive(Clone, Copy)]
+pub struct Run<'a> {
+    pub generation: u64,
+    pub until: Instant,
+    pub peer: Option<&'a std::net::TcpStream>,
+}
 
 pub trait Desktop: Send + Sync {
     /// The native Kalino window gained or lost keyboard focus.
@@ -36,6 +44,10 @@ pub trait Desktop: Send + Sync {
     fn grab(&self) -> Result<Frame, Error>;
     /// Run one action. Never a seq or a wait: the agent runs those itself.
     fn perform(&self, action: &Action) -> Result<(), Error>;
+    /// Backends with incremental input can check the request before each write.
+    fn perform_in(&self, action: &Action, _run: Run<'_>) -> Result<(), Error> {
+        self.perform(action)
+    }
     /// A frame as the host sees it: one pixel a logical unit, the pointer drawn in where it is, shrunk to `width`
     /// pixels wide when that is narrower.
     fn composed(&self, frame: &Frame, width: usize) -> Result<Frame, Error>;

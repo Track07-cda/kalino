@@ -194,7 +194,7 @@ fn as_the_app_it_runs_the_core_and_stops_it_before_it_quits() {
 
 /// What the agent's /mic gives the core: its first `n` bytes.
 fn reaching_the_core(agent: &Arc<Agent>, n: usize) -> Vec<u8> {
-    let ask = Request { method: "GET".into(), path: "/mic".into(), query: HashMap::new(), headers: HashMap::new(),
+    let ask = Request { peer: None, method: "GET".into(), path: "/mic".into(), query: HashMap::new(), headers: HashMap::new(),
                         body: Vec::new() };
     let Response::Stream(_, stream) = agent.handle(ask) else { panic!("/mic is no stream") };
     let mut got = Vec::new();

@@ -444,6 +444,7 @@ fn stop_during_drag_releases_inputs_and_revocation_blocks_actions() -> Result<()
     });
     let agent = Agent::new(desktop.clone());
     let run = |agent: &Arc<Agent>, body: &[u8]| match agent.handle(Request {
+        peer: None,
         method: "POST".into(),
         path: "/run".into(),
         query: Default::default(),
