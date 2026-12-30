@@ -457,8 +457,11 @@ impl Wayland {
 
     fn require_key(&self, sym: u32) -> Result<(), Error> {
         self.check_keyboard_target()?;
-        if self.eis.lock().unwrap().as_ref().is_some_and(|e| !e.has_key(sym)) {
-            return unable(format!("keysym {sym:#x} missing from EIS keymap"));
+        if let Some(eis) = self.eis.lock().unwrap().as_ref() {
+            eis.check_modifiers().map_err(Error::Unable)?;
+            if !eis.has_key(sym) {
+                return unable(format!("keysym {sym:#x} missing from EIS keymap"));
+            }
         }
         Ok(())
     }
@@ -541,6 +544,14 @@ impl Wayland {
         }
         if a.kind == "type" {
             self.check_keyboard_target()?;
+            // A pending key_down can turn literal text into shortcuts or change
+            // its case. Intentional chords still go through keys and key_up.
+            if self.state.lock().unwrap().held.iter().any(|up| matches!(up, Event::Key(..))) {
+                return unable("release held keys before typing text");
+            }
+            if let Some(eis) = self.eis.lock().unwrap().as_ref() {
+                eis.check_modifiers().map_err(Error::Unable)?;
+            }
             let current = access.active().0;
             if !a.window.is_empty() && current != a.window {
                 return unable("window_changed: focus changed before typing");

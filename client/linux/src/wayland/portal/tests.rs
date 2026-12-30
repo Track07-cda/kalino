@@ -393,6 +393,8 @@ fn the_panel_cannot_receive_the_agents_keys_but_releases_still_work() -> Result<
     };
     let worker = thread::spawn(move || {
         act("key_down", json!({"key":"ctrl"})).unwrap();
+        let why = act("type", json!({"text":"a"})).unwrap_err().to_string();
+        assert!(why.contains("release held keys"), "{why}");
         app.happened(Happened::Focused(true));
         for (kind, args) in [
             ("type", json!({"text":"hello"})),

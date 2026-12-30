@@ -22,6 +22,56 @@ use xkeysym::{key, Keysym};
 
 type Layout = HashMap<u32, (u32, bool)>; // keysym -> evdev key and Shift
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Modifiers {
+    group: u32,
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+}
+
+#[derive(Default)]
+struct Keyboard {
+    // Per group, the layouts under the supported XKB lock masks. No raw
+    // XKB pointers are shared between the EIS reader and the input thread.
+    layouts: Vec<HashMap<u32, Layout>>,
+    shift: u32,
+    control: u32,
+    alt: u32,
+    super_key: u32,
+}
+
+impl Keyboard {
+    fn held_mask(&self, held: &Layout) -> u32 {
+        let mut mask = 0;
+        for (&sym, &(_, shift)) in held {
+            if shift {
+                mask |= self.shift;
+            }
+            mask |= match sym {
+                key::Shift_L | key::Shift_R => self.shift,
+                key::Control_L | key::Control_R => self.control,
+                key::Alt_L | key::Alt_R => self.alt,
+                key::Super_L | key::Super_R => self.super_key,
+                _ => 0,
+            };
+        }
+        mask
+    }
+
+    fn layout(&self, state: Modifiers, held: &Layout) -> Result<&Layout, String> {
+        let own = self.held_mask(held);
+        if state.latched != 0 || state.depressed & !own != 0 {
+            return Err("EIS keyboard has an external or latched modifier; release it before typing".into());
+        }
+        let group = self.layouts.get(state.group as usize).ok_or("unknown EIS keyboard layout")?;
+        let layout = group.get(&state.locked).ok_or("unsupported locked EIS modifier")?;
+        // An explicit chord asks for physical keys. Turning Ctrl+v into
+        // Ctrl+Shift+v under Caps Lock would invoke a different shortcut.
+        Ok(if own != 0 { &group[&0] } else { layout })
+    }
+}
+
 fn exact_region(r: &Region, (x, y): (i32, i32), size: Option<(i32, i32)>) -> bool {
     size.is_some_and(|(w, h)| [x, y, w, h].map(i64::from) == [r.x, r.y, r.width, r.height].map(i64::from))
 }
@@ -61,8 +111,8 @@ struct Devices {
     active: Vec<Device>,
     monitors: Option<Monitors>,
     single: Stream,
-    layouts: Vec<Layout>,
-    group: u32,
+    keyboard: Keyboard,
+    modifiers: HashMap<Device, Modifiers>,
     closed: Option<String>,
 }
 
@@ -166,8 +216,13 @@ impl Devices {
         Ok(())
     }
 
+    fn modifiers(&self) -> Modifiers {
+        // EIS can publish a device's initial modifiers before it resumes.
+        self.get::<ei::Keyboard>().and_then(|(dev, _)| self.modifiers.get(dev).copied()).unwrap_or_default()
+    }
+
     fn key(&self, sym: u32) -> Option<(u32, bool)> {
-        self.layouts.get(self.group as usize)?.get(&sym).copied()
+        self.keyboard.layouts.get(self.modifiers().group as usize)?.get(&0)?.get(&sym).copied()
     }
 }
 
@@ -176,6 +231,7 @@ pub struct Eis {
     connection: Connection,
     devices: Arc<Mutex<Devices>>,
     held: Layout, // key releases must use the same codes, even if the layout changes
+    auto_shift: Option<u32>,
 }
 
 impl Drop for Eis {
@@ -207,8 +263,8 @@ fn listen(
             }
             EiEvent::DeviceResumed(e) => {
                 let mut d = devices.lock().unwrap();
-                if e.device.has_capability(Cap::Keyboard) && d.layouts.is_empty() {
-                    d.layouts = layouts(e.device.keymap())?;
+                if e.device.has_capability(Cap::Keyboard) && d.keyboard.layouts.is_empty() {
+                    d.keyboard = layouts(e.device.keymap())?;
                 }
                 e.device.device().start_emulating(connection.serial(), d.active.len() as u32 + 1);
                 connection.flush().map_err(error)?;
@@ -222,7 +278,12 @@ fn listen(
                     started = true;
                 }
             }
-            EiEvent::KeyboardModifiers(e) => devices.lock().unwrap().group = e.group,
+            EiEvent::KeyboardModifiers(e) => {
+                devices.lock().unwrap().modifiers.insert(
+                    e.device,
+                    Modifiers { group: e.group, depressed: e.depressed, latched: e.latched, locked: e.locked },
+                );
+            }
             EiEvent::DevicePaused(_) | EiEvent::DeviceRemoved(_) | EiEvent::SeatRemoved(_) => {
                 return Err("EIS input device paused or removed".into());
             }
@@ -294,7 +355,7 @@ impl Eis {
                 return Err(format!("EIS initialization failed: {why}"));
             }
         };
-        Ok(Self { socket, connection, devices, held: Layout::new() })
+        Ok(Self { socket, connection, devices, held: Layout::new(), auto_shift: None })
     }
 
     pub fn check(&self) -> Result<(), String> {
@@ -304,6 +365,11 @@ impl Eis {
     pub fn contains(&self, x: f64, y: f64) -> bool {
         let d = self.devices.lock().unwrap();
         d.check().is_ok() && d.motion(x, y).is_ok()
+    }
+
+    pub fn check_modifiers(&self) -> Result<(), String> {
+        let d = self.devices.lock().unwrap();
+        d.keyboard.layout(d.modifiers(), &self.held).map(|_| ())
     }
 
     pub fn has_key(&self, sym: u32) -> bool {
@@ -341,7 +407,13 @@ impl Eis {
                 dev
             }
             Event::Key(sym, down) => {
-                let key = if down { d.key(sym) } else { self.held.remove(&sym) };
+                // Consult current state for every press. Always release the
+                // original code even after the group or modifier mask changed.
+                let key = if down {
+                    d.keyboard.layout(d.modifiers(), &self.held)?.get(&sym).copied()
+                } else {
+                    self.held.remove(&sym)
+                };
                 if let Some((code, shifted)) = key {
                     let (dev, keyboard) = d.get::<ei::Keyboard>().ok_or("EIS keyboard removed")?;
                     let shift = shifted
@@ -349,13 +421,16 @@ impl Eis {
                         && !self.held.contains_key(&key::Shift_R)
                         && !self.held.values().any(|&(_, held)| held);
                     let state = if down { KeyState::Press } else { KeyState::Released };
-                    let left_shift = d.key(key::Shift_L).map_or(42, |(code, _)| code);
                     if down && shift {
-                        keyboard.key(left_shift, state)
+                        let (left_shift, _) = d.key(key::Shift_L).ok_or("Shift missing from EIS keymap")?;
+                        keyboard.key(left_shift, state);
+                        self.auto_shift = Some(left_shift);
                     }
                     keyboard.key(code, state);
                     if !down && shift {
-                        keyboard.key(left_shift, state)
+                        if let Some(left_shift) = self.auto_shift.take() {
+                            keyboard.key(left_shift, state);
+                        }
                     }
                     if down {
                         self.held.insert(sym, (code, shifted));
@@ -385,9 +460,9 @@ impl Eis {
     }
 }
 
-/// Read XKB's first two levels once for all layouts. Load the system library at run time so
+/// Resolve keys through XKB so the case and shift level include keyboard locks. Load the system library at run time so
 /// this agent still builds without the development headers and works without it on X11.
-fn layouts(keymap: Option<&Keymap>) -> Result<Vec<Layout>, String> {
+fn layouts(keymap: Option<&Keymap>) -> Result<Keyboard, String> {
     let mut bytes = Vec::new();
     if let Some(k) = keymap {
         if !(1..=16 * 1024 * 1024).contains(&k.size) {
@@ -401,7 +476,7 @@ fn layouts(keymap: Option<&Keymap>) -> Result<Vec<Layout>, String> {
     }
     type Ptr = *mut c_void;
     // SAFETY: libxkbcommon.so.0 ABI. Load all functions before allocating. The buffer stays
-    // alive through compilation and each symbols array is borrowed only until the next call.
+    // alive through compilation and all XKB objects are freed before unloading the library.
     unsafe {
         let lib = libloading::Library::new("libxkbcommon.so.0").map_err(error)?;
         let context = lib.get::<unsafe extern "C" fn(u32) -> Ptr>("xkb_context_new").map_err(error)?;
@@ -413,9 +488,14 @@ fn layouts(keymap: Option<&Keymap>) -> Result<Vec<Layout>, String> {
             lib.get::<unsafe extern "C" fn(Ptr, Ptr, u32) -> Ptr>("xkb_keymap_new_from_names").map_err(error)?;
         let free_map = lib.get::<unsafe extern "C" fn(Ptr)>("xkb_keymap_unref").map_err(error)?;
         let groups = lib.get::<unsafe extern "C" fn(Ptr) -> u32>("xkb_keymap_num_layouts").map_err(error)?;
-        let symbols = lib
-            .get::<unsafe extern "C" fn(Ptr, u32, u32, u32, *mut *const u32) -> i32>("xkb_keymap_key_get_syms_by_level")
+        let index =
+            lib.get::<unsafe extern "C" fn(Ptr, *const c_char) -> u32>("xkb_keymap_mod_get_index").map_err(error)?;
+        let new_state = lib.get::<unsafe extern "C" fn(Ptr) -> Ptr>("xkb_state_new").map_err(error)?;
+        let free_state = lib.get::<unsafe extern "C" fn(Ptr)>("xkb_state_unref").map_err(error)?;
+        let update = lib
+            .get::<unsafe extern "C" fn(Ptr, u32, u32, u32, u32, u32, u32) -> u32>("xkb_state_update_mask")
             .map_err(error)?;
+        let sym = lib.get::<unsafe extern "C" fn(Ptr, u32) -> u32>("xkb_state_key_get_one_sym").map_err(error)?;
         let ctx = context(0);
         if ctx.is_null() {
             return Err("cannot initialize XKB".into());
@@ -429,22 +509,41 @@ fn layouts(keymap: Option<&Keymap>) -> Result<Vec<Layout>, String> {
         if map.is_null() {
             return Err("cannot compile EIS keymap".into());
         }
-        let mut layouts = Vec::new();
+        let state = new_state(map);
+        if state.is_null() {
+            free_map(map);
+            return Err("cannot initialize XKB state".into());
+        }
+        let mask = |name: &std::ffi::CStr| 1u32.checked_shl(index(map, name.as_ptr())).unwrap_or(0);
+        let (caps, num) = (mask(c"Lock"), mask(c"Mod2"));
+        let mut keyboard = Keyboard {
+            shift: mask(c"Shift"),
+            control: mask(c"Control"),
+            alt: mask(c"Mod1"),
+            super_key: mask(c"Mod4"),
+            ..Keyboard::default()
+        };
         for group in 0..groups(map) {
-            let mut layout = Layout::new();
-            for level in 0..=1 {
-                for code in 1..=767 {
-                    // Linux KEY_MAX, XKB codes start eight above evdev
-                    let mut syms = std::ptr::null();
-                    if symbols(map, code + 8, group, level, &mut syms) == 1 && !syms.is_null() {
-                        layout.entry(*syms).or_insert((code, level == 1));
+            let mut locks = HashMap::new();
+            for locked in [0, caps, num, caps | num] {
+                let mut layout = Layout::new();
+                for shift in [false, true] {
+                    update(state, if shift { keyboard.shift } else { 0 }, 0, locked, 0, 0, group);
+                    for code in 1..=767 {
+                        // Linux KEY_MAX, XKB codes start eight above evdev.
+                        let symbol = sym(state, code + 8);
+                        if symbol != 0 {
+                            layout.entry(symbol).or_insert((code, shift));
+                        }
                     }
                 }
+                locks.insert(locked, layout);
             }
-            layouts.push(layout);
+            keyboard.layouts.push(locks);
         }
+        free_state(state);
         free_map(map);
-        Ok(layouts)
+        Ok(keyboard)
     }
 }
 
@@ -584,10 +683,12 @@ mod tests {
         dev.device_type(eis::device::DeviceType::Virtual);
         let keyboard = dev.interface::<eis::Keyboard>(1);
         let map = br#"xkb_keymap {
-          xkb_keycodes "k" { minimum=8; maximum=255; <RET>=36; <AC01>=38; <LFSH>=50; };
-          xkb_types "t" { type "TWO_LEVEL" { modifiers=Shift; map[Shift]=Level2; }; };
+          xkb_keycodes "k" { minimum=8; maximum=255; <RET>=36; <AC01>=38; <LFSH>=51; };
+          xkb_types "t" { type "ALPHABETIC" {
+              modifiers=Shift+Lock; map[Shift]=Level2; map[Lock]=Level2; map[Shift+Lock]=Level1;
+          }; };
           xkb_compatibility "c" {};
-          xkb_symbols "s" { key <RET>{[Return]}; key <AC01>{[a,A]}; key <LFSH>{[Shift_L]}; };
+          xkb_symbols "s" { key <RET>{[Return]}; key <AC01>{type="ALPHABETIC", [a,A]}; key <LFSH>{[Shift_L]}; };
         };"#;
         let mut fd = File::from(memfd_create("keymap", MemfdFlags::CLOEXEC).unwrap());
         fd.write_all(map).unwrap();
@@ -601,6 +702,7 @@ mod tests {
         dev.region_mapping_id("shared");
         dev.region(800, 0, 800, 600, 2.);
         dev.done();
+        keyboard.modifiers(1, 0, 2, 0, 0);
         dev.resumed(2);
         ctx.flush().unwrap();
         assert!(matches!(request(), Request::Device(_, eis::device::Request::StartEmulating { .. })));
@@ -668,6 +770,47 @@ mod tests {
         assert!(!input.contains(1., 0.25));
         assert!(!input.contains(f64::NAN, 0.25));
         assert!(input.can_type(key::Return));
+        let devices = input.devices.clone();
+        let modifiers = |serial, depressed, locked, latched, group| {
+            keyboard.modifiers(serial, depressed, locked, latched, group);
+            ctx.flush().unwrap();
+            let expected = Modifiers { depressed, locked, latched, group };
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while devices.lock().unwrap().modifiers() != expected {
+                assert!(std::time::Instant::now() < end, "modifier update was not received");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let stroke = |want, expected| {
+            assert!(matches!(request(), Request::Keyboard(_, eis::keyboard::Request::Key { key: actual, state })
+                if actual == want && expected == state));
+        };
+        let finish = || assert!(matches!(request(), Request::Device(_, eis::device::Request::Frame { .. })));
+        assert_eq!(devices.lock().unwrap().modifiers().locked, 2); // Caps Lock: lower case requires Shift
+        input.send(Event::Key(key::a, true)).unwrap();
+        stroke(51 - 8, KeyState::Press);
+        stroke(30, KeyState::Press);
+        finish();
+        modifiers(4, 0, 0, 0, 1); // release both keys with the original mapping
+        input.send(Event::Key(key::a, false)).unwrap();
+        stroke(30, KeyState::Released);
+        stroke(51 - 8, KeyState::Released);
+        finish();
+        modifiers(5, 0, 2, 0, 0);
+        for (down, state) in [(true, KeyState::Press), (false, KeyState::Released)] {
+            input.send(Event::Key(key::A, down)).unwrap();
+            stroke(30, state);
+            finish();
+        }
+        for (serial, depressed, locked, latched, group) in
+            [(6, 4, 0, 0, 0), (7, 0, 0, 1, 0), (8, 0, 4, 0, 0), (9, 0, 0, 0, 1)]
+        {
+            modifiers(serial, depressed, locked, latched, group);
+            assert!(input.check_modifiers().is_err());
+            assert!(input.send(Event::Key(key::a, true)).is_err());
+        }
+        modifiers(10, 0, 0, 0, 0);
+        input.check_modifiers().unwrap();
         input.send(Event::Motion(0.5, 0.25)).unwrap();
         assert!(matches!(
             request(),
