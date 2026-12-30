@@ -28,7 +28,7 @@ use kalino_base::places::AGENT_PORT;
 use kalino_base::protocol::{element_path, esc_counts, hand_counts, scrolled, step_parts, Action, Element, Num,
                             Observation, Overlay, Rect, Screen, Show, Window};
 use kalino_base::{lang, py};
-use kalino_wire::action::{notches, PRESSES, SCROLLED};
+use kalino_wire::action::{may_write_text, notches, PRESSES, SCROLLED};
 use kalino_wire::controls::{secret, BUDGET, ELEMENTS_PARTIAL, PARTIAL};
 use kalino_wire::frame::{rgb_sum, Frame};
 use kalino_wire::route;
@@ -576,7 +576,7 @@ fn outcome(a: &Action, d: &Json) -> Outcome {
     if !ok(d) {
         // Recognize the agent's explicit marker before failed() truncates long messages. Never infer
         // uncertainty from the wording of an ordinary error or from text quoted inside one.
-        if a.kind == "type" && d.get("ok") == Some(&Value::Bool(false)) {
+        if d.get("ok") == Some(&Value::Bool(false)) && may_write_text(&a.kind, &a.args) {
             let msg = d.get("error").and_then(Value::as_str).unwrap_or("");
             let detail = msg.strip_prefix(INPUT_UNCERTAIN).and_then(|s| s.strip_prefix(": "));
             if let Some(why) = detail.filter(|s| !s.trim().is_empty()) {
@@ -593,13 +593,30 @@ fn outcome(a: &Action, d: &Json) -> Outcome {
 }
 
 #[test]
-fn uncertain_input_only_for_an_explicit_type_error() {
+fn uncertain_input_only_for_an_explicit_write_error() {
     let outcome_of = |kind: &str, reply: Value| {
         outcome(&Action { kind: kind.into(), ..Action::default() }, reply.as_object().unwrap())
     };
     let reply = json!({"ok": false, "error": "input_uncertain: verification timed out"});
     assert_eq!(outcome_of("type", reply.clone()), (INPUT_UNCERTAIN.into(), "verification timed out".into()));
-    assert_eq!(outcome_of("keys", reply).0, "failed");
+    for (kind, args, expected) in [
+        ("keys", json!({"combo":"a+b"}), INPUT_UNCERTAIN),
+        ("keys", json!({"combo":"ctrl+v"}), INPUT_UNCERTAIN),
+        ("keys", json!({"combo":"shift+insert"}), INPUT_UNCERTAIN),
+        ("key_down", json!({"key":"x"}), INPUT_UNCERTAIN),
+        ("click", json!({"hold":"x"}), INPUT_UNCERTAIN),
+        ("keys", json!({"combo":"ctrl+shift"}), "failed"),
+        ("keys", json!({"combo":"ctrl+a"}), "failed"),
+        ("keys", json!({"combo":"shift+"}), "failed"),
+        ("keys", json!({"combo":"cmd + v"}), INPUT_UNCERTAIN),
+        ("key_down", json!({"key":"shift"}), "failed"),
+        ("key_up", json!({"key":"x"}), "failed"),
+        ("click", json!({"hold":"ctrl"}), "failed"),
+        ("click", json!({}), "failed"),
+    ] {
+        let a = Action { kind: kind.into(), args: args.as_object().unwrap().clone(), ..Action::default() };
+        assert_eq!(outcome(&a, reply.as_object().unwrap()).0, expected, "{kind} {args}");
+    }
     assert_eq!(outcome_of("type", json!({"ok": false, "stale": true, "error": "input_uncertain: ignored"})).0, STALE);
     assert_eq!(outcome_of("type", json!({"ok": true, "error": "input_uncertain: ignored"})), done());
     for msg in ["input_uncertain", "input_uncertain: ", "other: input_uncertain: quoted"] {

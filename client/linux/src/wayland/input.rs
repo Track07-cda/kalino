@@ -178,24 +178,53 @@ fn typing_error(error: Error, sent: bool) -> Error {
 
 /// Printable keys can arrive as a combo, a held key on a pointer action or
 /// a separate key_down. Keep navigation, shortcuts and releases available.
-fn writes_text(steps: &[Step], held: &[Event]) -> bool {
+fn first_write(steps: &[Step], held: &[Event]) -> Option<usize> {
     let mut ctrl = held.contains(&Event::Key(key::Control_L, false));
     let mut shift = held.contains(&Event::Key(key::Shift_L, false));
     let mut shortcut = held.iter().any(|e| matches!(e, Event::Key(key::Super_L | key::Alt_L, false)));
-    for step in steps {
+    for (index, step) in steps.iter().enumerate() {
         let Step::Send(Event::Key(sym, true)) = *step else { continue };
         match sym {
             key::Control_L => ctrl = true,
             key::Shift_L => shift = true,
             key::Alt_L | key::Super_L => shortcut = true,
-            key::Insert if shift => return true,
-            key::v | key::V if ctrl => return true,
-            key::u | key::U if ctrl && shift => return true,
-            _ if !ctrl && !shortcut && Keysym::new(sym).key_char().is_some_and(|c| !c.is_control()) => return true,
+            key::Insert if shift => return Some(index),
+            key::v | key::V if ctrl => return Some(index),
+            key::u | key::U if ctrl && shift => return Some(index),
+            _ if !ctrl && !shortcut && Keysym::new(sym).key_char().is_some_and(|c| !c.is_control()) => {
+                return Some(index)
+            }
             _ => (),
         }
     }
-    false
+    None
+}
+
+/// Validate the focus before each press. Only a potentially delivered write
+/// makes later failures uncertain, including a release or pointer event.
+fn dispatch(
+    steps: Vec<Step>,
+    first: Option<usize>,
+    mut check: impl FnMut() -> Result<(), Error>,
+    mut emit: impl FnMut(Event) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut written = false;
+    for (index, step) in steps.into_iter().enumerate() {
+        match step {
+            Step::Delay(ms) => sleep(Duration::from_millis(ms)),
+            Step::Send(event) => {
+                if matches!(event, Event::Key(_, true)) {
+                    if written {
+                        sleep(FOCUS_SETTLE);
+                    }
+                    check().map_err(|e| typing_error(e, written))?;
+                }
+                written |= first == Some(index);
+                emit(event).map_err(|e| typing_error(e, written))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn codepoint(ch: char) -> Vec<Event> {
@@ -418,7 +447,8 @@ impl Wayland {
                     target.focus.check_keys()
                 },
                 |event| {
-                    *sent = true;
+                    // Ctrl and Shift alone cannot have inserted a character.
+                    *sent |= event == Event::Key(key::u, true);
                     self.emit(event)
                 },
             )?;
@@ -469,7 +499,8 @@ impl Wayland {
                 _ => (),
             }
         }
-        let typing = writes_text(&steps, &self.state.lock().unwrap().held);
+        let first = first_write(&steps, &self.state.lock().unwrap().held);
+        let typing = first.is_some();
         let navigation = steps.iter().any(|s| matches!(s, Step::Send(Event::Key(key::Tab | key::Return, true))));
         if typing && navigation {
             return bad("send navigation and printable keys as separate actions");
@@ -490,22 +521,7 @@ impl Wayland {
         } else {
             None
         };
-        let mut pressed = false;
-        for step in steps {
-            match step {
-                Step::Delay(ms) => sleep(Duration::from_millis(ms)),
-                Step::Send(event) => {
-                    if let (Some(focus), Event::Key(_, true)) = (&target, event) {
-                        if pressed {
-                            sleep(FOCUS_SETTLE);
-                        }
-                        focus.check_keys().map_err(|e| typing_error(e, pressed))?;
-                        pressed = true;
-                    }
-                    self.emit(event)?;
-                }
-            }
-        }
+        dispatch(steps, first, || target.as_ref().map_or(Ok(()), KeyFocus::check_keys), |event| self.emit(event))?;
         if navigation {
             self.state.lock().unwrap().navigation =
                 origin.map(|origin| Navigation { origin, count, sent: Instant::now() });
@@ -529,13 +545,71 @@ mod tests {
     const SIZE: (f64, f64, f64) = (1280., 800., 1.5);
 
     #[test]
+    fn only_a_possible_write_makes_a_later_interruption_uncertain() {
+        for (combo, expected) in [("a+b", true), ("shift+x", false), ("ctrl+v", false)] {
+            let steps = gesture(&action("keys", json!({"combo":combo})), SIZE, &State::default(), None).unwrap();
+            let first = first_write(&steps, &[]);
+            let mut checked = false;
+            let result = dispatch(
+                steps,
+                first,
+                || {
+                    if checked {
+                        return unable("lost focus");
+                    }
+                    checked = true;
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+            assert_eq!(result.unwrap_err().to_string().starts_with(INPUT_UNCERTAIN), expected);
+        }
+        for combo in ["shift+insert", "ctrl+v", "a"] {
+            let steps = gesture(&action("keys", json!({"combo":combo})), SIZE, &State::default(), None).unwrap();
+            let first = first_write(&steps, &[]);
+            let result = dispatch(
+                steps,
+                first,
+                || Ok(()),
+                |e| {
+                    if matches!(e, Key(_, false)) {
+                        return unable("lost connection");
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.unwrap_err().to_string().starts_with(INPUT_UNCERTAIN));
+        }
+    }
+
+    #[test]
     fn guard_printable_keys_even_outside_type_and_always_allow_releases() {
         let guarded = |kind, args, state: &State| {
-            let steps = gesture(&action(kind, args), SIZE, state, None).unwrap();
-            writes_text(&steps, &state.held)
+            let a = action(kind, args);
+            let steps = gesture(&a, SIZE, state, None).unwrap();
+            let writes = first_write(&steps, &state.held).is_some();
+            if writes {
+                assert!(kalino_agent_core::action::may_write_text(kind, &a.args), "{a:?}");
+            }
+            writes
         };
         let state = State::default();
-        for combo in ["a", "9", "space", "shift+x", "ctrl+v", "ctrl+shift+v", "shift+insert", "ctrl+shift+u"] {
+        for combo in [
+            "a",
+            "9",
+            "space",
+            "shift+x",
+            "ctrl+v",
+            "ctrl+shift+v",
+            "shift+insert",
+            "ctrl+shift+u",
+            " a + b ",
+            "ctrl + V",
+            "shift + ins ",
+            "spacebar",
+            "+",
+            "shift++",
+        ] {
             assert!(guarded("keys", json!({"combo":combo}), &state), "{combo}");
         }
         for combo in ["tab", "shift+tab", "esc", "left", "ctrl+l", "alt+tab", "super+up", "ctrl+a"] {

@@ -295,7 +295,7 @@ struct Stream {
     steps: usize,
     /// steps that ran, and what those said of how they ran; actions answered, and those of them done
     ran: usize,
-    /// The last answered action stopped at one type step whose effect could not be confirmed.
+    /// The last answered action stopped at one input step whose effect could not be confirmed.
     uncertain_input: bool,
     told: Vec<String>,
     answered: usize,
@@ -2257,7 +2257,7 @@ impl Core {
             return self.cycle(t, "streamed", None);    // a want_cycle from what voided it, if any
         }
         let all = s.read.iter().map(|r| step_parts(&r.kind, &r.args).len()).sum::<usize>() + s.unread;
-        // Count the uncertain type step separately from sent actions whose answers never came.
+        // Count the uncertain write separately from sent actions whose answers never came.
         let unanswered = &s.sent[s.answered.min(s.sent.len())..];
         let unknown = usize::from(s.uncertain_input)
             + unanswered.iter().map(|a| step_parts(&a.kind, &a.args).len()).sum::<usize>();
@@ -2508,7 +2508,7 @@ fn not_there_line() -> String {
     tr("The control the model pointed at is not there", &[])
 }
 
-/// A failed execution can report exactly one uncertain type step, including inside a sequence.
+/// A failed execution can report exactly one uncertain write, including inside a sequence.
 fn uncertain_input(ev: &Executed, a: &Action) -> Option<(usize, String)> {
     if ev.status != "failed" {
         return None;
@@ -2518,7 +2518,8 @@ fn uncertain_input(ev: &Executed, a: &Action) -> Option<(usize, String)> {
         return None;
     }
     let steps = step_parts(&a.kind, &a.args);
-    (steps.len() == all && steps.get(n)?.0 == "type").then_some((n, why))
+    let (kind, args) = steps.get(n)?;
+    (steps.len() == all && kalino_wire::action::may_write_text(kind, args)).then_some((n, why))
 }
 
 /// Why the work stops where a step did not work.
@@ -2532,6 +2533,22 @@ fn show(status: &str, label: &str) -> Effect {
 
 fn say(text: &str) -> Effect {
     Effect::Say(Say { text: text.into() })
+}
+
+#[test]
+fn an_uncertain_chord_pauses_even_in_a_sequence() {
+    for (kind, args) in [("keys", json!({"combo":"a+b"})), ("key_down", json!({"key":"x"})),
+                         ("drag", json!({"hold":"x"})), ("keys", json!({"combo":"ctrl+v"}))] {
+        let mut core = Core::new("", CoreConfig::default(), None);
+        let mut a = Action { action_id: "batch".into(), kind: "seq".into(), ..Action::default() };
+        a.args.insert("steps".into(), json!([{"kind":kind,"args":args}, {"kind":"keys","args":{"combo":"return"}}]));
+        let ev = Executed { action_id: a.action_id.clone(), status: "failed".into(),
+                            reason: not_known(0,1,2,CHECK_INPUT), ..Executed::default() };
+        core.acting = Some(a);
+        let effects = core.handle(&Event::Executed(ev));
+        assert!(core.paused && core.status == "stuck");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Observe(_) | Effect::Plan(_) | Effect::Dispatch(_))));
+    }
 }
 
 #[test]
