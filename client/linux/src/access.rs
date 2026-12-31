@@ -2,6 +2,8 @@
 //! point (GET /element), the clickable targets near one (GET /near), and the list of the front window's controls (GET
 //! /elements) read with the walk of kalino_agent_core::controls, by whose refs an action finds its control again. Every
 //! question goes to AT-SPI through Atspi: the bus's answers (Dbus), or a test's.
+mod unicode;
+
 use kalino_agent_core::action::Action;
 use kalino_agent_core::controls::{self, role, Area, Control, Details, Refs, Tree, LONGEST};
 use kalino_agent_core::wire::{stale, unable, Error};
@@ -40,6 +42,7 @@ pub mod state {
     pub const ACTIVE: u64 = 1 << 1;
     pub const CHECKED: u64 = 1 << 4;
     pub const EDITABLE: u64 = 1 << 7;
+    pub const FOCUSED: u64 = 1 << 12;
     pub const SELECTED: u64 = 1 << 23;
     pub const SENSITIVE: u64 = 1 << 24;
     pub const SHOWING: u64 = 1 << 25;
@@ -941,7 +944,16 @@ impl Access {
     pub fn with_bus<T>(&self, f: impl FnOnce(&Dbus) -> Option<T>) -> Option<T> {
         let mut conn = self.conn.lock().unwrap();
         if conn.is_none() {
-            *conn = bus().ok()
+            let c = bus().ok()?;
+            // Some bridges only maintain ACTIVE after a client registers interest in window activation.
+            // Ask on the Wayland connection. No event payloads or keystrokes are needed.
+            if self.coords == WINDOW {
+                for event in ["window:activate", "window:deactivate"] {
+                    let _ = c.call_method(Some(REGISTRY), "/org/a11y/atspi/registry", Some(REGISTRY),
+                                          "RegisterEvent", &(event, Vec::<&str>::new(), ""));
+                }
+            }
+            *conn = Some(c);
         }
         let made = f(&Dbus(conn.as_ref()?, self.coords));
         if made.is_none() {
@@ -976,6 +988,13 @@ impl Access {
         };
         let placed = self.placed.lock().unwrap().clone();
         let acted = self.with_bus(|bus| {
+            // Grabbing focus again can select the whole entry or move its caret. The Unicode path
+            // will independently verify that this ref is the only focused control before writing.
+            if a.kind == "type" && a.string("text").is_some_and(|t|
+                t.split(['\t', '\n', '\r']).next().is_some_and(|first| !first.is_ascii()))
+                && bus.states(&n).is_ok_and(|s| s & FOCUSED != 0) {
+                return Some(Ok(Acted::Done));
+            }
             let by = placed.as_ref().filter(|(w, _)| top(bus, &n).as_ref() == Some(w)).map(|(_, b)| *b);
             let shifted = Shifted { bus, by: by.unwrap_or_default() };
             Some(act(&shifted, &n, a, screen, clear, Way::Named { placed: by.is_some() }))

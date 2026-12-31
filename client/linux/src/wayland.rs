@@ -1,7 +1,7 @@
 //! The desktop on Wayland (GNOME): the screen, the pointer and the keyboard through one portal session (portal),
 //! whose stream PipeWire hands over (pipewire); the controls through AT-SPI as on X11 (access), each window's place
 //! on the screen from GNOME Shell's stage (stage), and an action by a control's ref done by AT-SPI itself where it can
-//! be (access::Way::Named). Text the keyboard may lack is pasted, the user's clipboard text put back after. Kalino's
+//! be (access::Way::Named). Text the keyboard may lack goes through AT-SPI where the field supports it. Kalino's
 //! own window runs under XWayland (main), where it can be placed and kept above; no ring marks a click here.
 //!
 //! What it cannot do without a GNOME Shell extension: hear Esc (Kalino's window has its Stop), or bring another
@@ -240,7 +240,9 @@ impl Wayland {
                 let apps = bus.children(&access::registry()).ok()?;
                 *group = stage::group(bus, &apps);
             }
-            let found = stage::boxes(bus, group.as_ref()?);
+            // An absent stage does not invalidate the accessibility connection or its focus registration.
+            let Some(node) = group.as_ref() else { return Some(Vec::new()) };
+            let found = stage::boxes(bus, node);
             if found.is_empty() {
                 *group = None;
             }
@@ -295,18 +297,39 @@ impl Wayland {
         }
     }
 
-    /// Text typed where the keyboard is: keys as keys, plain ASCII by its keysyms, the rest pasted.
-    fn type_text(&self, s: &Session, text: &str) -> Result<(), Error> {
-        for part in keys::typing(text) {
+    /// Leave keysyms and navigation to the portal. Only a field known to lack direct insertion needs a paste.
+    fn type_text(&self, s: &Session, a: &Action, text: &str) -> Result<(), Error> {
+        let check = || {
+            self.check()?;
+            if s.closed() || !s.drives() {
+                return unable("remote control is no longer available");
+            }
+            Ok(())
+        };
+        let mut target = if !a.target.is_empty() && !text.is_ascii() {
+            Some(self.access.text_target(&a.target)?)
+        } else { None };
+        let mut parts = keys::typing(text).into_iter().peekable();
+        while let Some(part) = parts.next() {
             match part {
-                Typed::Key(k) => self.tap(s, symbol(k)?)?,
+                Typed::Key(k) => {
+                    let tap = || self.tap(s, symbol(k)?);
+                    target = if matches!(parts.peek(), Some(Typed::Text(t)) if !keyed(t)) {
+                        Some(self.access.navigate_before_unicode(&a.window, target.as_ref(), tap)?)
+                    } else {
+                        tap()?;
+                        None
+                    };
+                }
                 Typed::Text(t) if keyed(&t) => {
                     let _off = ime::off();
                     for ch in t.chars() {
                         self.tap(s, Keysym::from_char(ch).raw())?;
                     }
                 }
-                Typed::Text(t) => self.paste(s, &t)?,
+                Typed::Text(t) => {
+                    self.access.insert_unicode(&a.window, target.as_ref(), &t, check, |verify| self.paste(s, &t, verify))?;
+                }
             }
         }
         Ok(())
@@ -314,8 +337,9 @@ impl Wayland {
 
     /// Text put in by the clipboard and Ctrl+V (Ctrl+Shift+V in a terminal), the text the user had on it offered again
     /// after; fails where the application did not take it.
-    fn paste(&self, s: &Session, text: &str) -> Result<(), Error> {
+    fn paste(&self, s: &Session, text: &str, verify: &dyn Fn() -> Result<(), Error>) -> Result<(), Error> {
         let theirs = s.clipboard_text();
+        verify()?;
         s.offer(text).map_err(Error::Unable)?;
         // the application that owned the clipboard hears it lost it a moment later: a paste before then puts in its
         // own old text (trials of 12-29)
@@ -329,6 +353,7 @@ impl Wayland {
         }
         combo.push(key::v);
         let pressed = (|| {
+            verify()?; // focus may have changed while the clipboard owner was notified
             for &k in &combo {
                 self.pressed(s, Held::Key(k), true)?;
             }
@@ -353,6 +378,10 @@ impl Wayland {
         if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
             return self.by_ref(a);
         }
+        self.direct(a)
+    }
+
+    fn direct(&self, a: &Action) -> Result<(), Error> {
         let _one = self.action.lock().unwrap();
         self.check()?;
         let live = self.live()?;
@@ -373,7 +402,7 @@ impl Wayland {
             return bad("expected both x and y");
         }
         match kind {
-            "type" => return self.type_text(s, &text("text")),
+            "type" => return self.type_text(s, a, &text("text")),
             "key_down" | "key_up" => return self.pressed(s, Held::Key(symbol(&text("key"))?), kind == "key_down"),
             "activate_app" => return apps::open(&text("app"), self),
             "click" | "move" | "drag" | "mouse_down" | "mouse_up" | "keys" | "scroll" => (),
@@ -467,9 +496,8 @@ impl Wayland {
             self.perform(&click)?;
         }
         if a.kind == "type" {
-            let mut typing = a.clone();
-            typing.target.clear();
-            return self.perform(&typing);
+            // GrabFocus can return before the new field has the keyboard. Keep its ref for the insertion check.
+            return self.direct(a);
         }
         Ok(())
     }
