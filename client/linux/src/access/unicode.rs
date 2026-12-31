@@ -427,6 +427,44 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_keys_each_wait_for_their_own_focus_change_before_inserting() {
+        use crate::wayland::typing_steps;
+        use kalino_agent_core::keys::Typed;
+
+        for text in ["\t\t中文🙂", "\n\n中文🙂", "\r\n\t中文🙂"] {
+            let mut a = field();
+            a.node.1 = "/first".try_into().unwrap();
+            let mut b = field();
+            b.node.1 = "/middle".try_into().unwrap();
+            let c = field();
+            let after = Field { position: Some((5, 8)), ..c.clone() };
+            let bus = Mock::new([
+                Some(a.clone()), Some(a), None, Some(b.clone()), // first key, delayed A -> B
+                Some(b.clone()), Some(b), None, Some(c.clone()), // second key, delayed B -> C
+                Some(c.clone()), Some(c.clone()), Some(after),
+            ]);
+            let mut target = None;
+            let mut taps = 0;
+            for (part, before_unicode) in typing_steps(text) {
+                match part {
+                    Typed::Key(_) => {
+                        assert!(before_unicode);
+                        target = Some(navigate(&bus, "", target.as_ref(), || { taps += 1; Ok(()) }).unwrap());
+                    }
+                    Typed::Text(t) => {
+                        assert_eq!(target.as_ref(), Some(&c.node));
+                        insert(&bus, "", target.as_ref(), &t, || Ok(()), |_| panic!("unexpected paste")).unwrap();
+                    }
+                }
+            }
+            assert_eq!(taps, 2);
+            assert_eq!(bus.writes.borrow().len(), 1);
+        }
+        assert!(typing_steps("a\tb\n").all(|(_, wait)| !wait));
+        assert!(typing_steps("中文\t\n").all(|(_, wait)| !wait));
+    }
+
+    #[test]
     fn navigation_waits_for_the_next_field_or_multiline_growth() {
         let mut next = field();
         next.node.1 = "/next".try_into().unwrap();

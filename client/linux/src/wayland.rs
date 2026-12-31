@@ -306,12 +306,11 @@ impl Wayland {
             }
             Ok(())
         };
-        let mut parts = keys::typing(text).into_iter().peekable();
-        while let Some(part) = parts.next() {
+        for (part, before_unicode) in typing_steps(text) {
             match part {
                 Typed::Key(k) => {
                     let tap = || self.tap(s, symbol(k)?);
-                    target = if matches!(parts.peek(), Some(Typed::Text(t)) if !keyed(t)) {
+                    target = if before_unicode {
                         Some(self.access.navigate_before_unicode(&a.window, target.as_ref(), tap)?)
                     } else {
                         tap()?;
@@ -319,6 +318,9 @@ impl Wayland {
                     };
                 }
                 Typed::Text(t) if keyed(&t) => {
+                    if let (true, Some(node)) = (before_unicode, &target) {
+                        self.access.confirm_focus(node)?;
+                    }
                     let _off = ime::off();
                     for ch in t.chars() {
                         self.tap(s, Keysym::from_char(ch).raw())?;
@@ -584,8 +586,15 @@ fn size_of(l: &Live) -> (f64, f64) {
     }
 }
 
-/// Whether text goes by keysyms: printable ASCII alone, which every Latin keyboard map has; Mutter drops a keysym the
-/// active map lacks without a word (trials of 12-28), so the rest is pasted.
+// Wait for every navigation leading up to an insertion. With two outstanding Tabs, observing one
+// focus change cannot tell us whether the second has taken effect. Leave trailing keys alone.
+pub(crate) fn typing_steps(text: &str) -> impl Iterator<Item = (Typed, bool)> {
+    let parts = keys::typing(text);
+    let last = parts.iter().rposition(|p| matches!(p, Typed::Text(t) if !keyed(t))).unwrap_or(0);
+    parts.into_iter().enumerate().map(move |(i, part)| (part, i < last))
+}
+
+/// Whether text goes by keysyms: printable ASCII alone, which every Latin keyboard map has.
 pub fn keyed(text: &str) -> bool {
     text.chars().all(|c| (' '..='~').contains(&c))
 }
