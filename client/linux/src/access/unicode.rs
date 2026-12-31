@@ -231,49 +231,46 @@ impl Dbus<'_> {
 }
 
 impl Access {
+    // Release the Access mutex before polling or sending input. Paste itself asks Access about terminals.
+    fn with_text_bus<T>(&self, f: impl FnOnce(&Dbus<'_>) -> Result<T>) -> Result<T> {
+        let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
+        f(&Dbus(&conn, WINDOW))
+    }
+
     // A click only needs to establish focus. It may legitimately leave a selection in the field.
     pub(crate) fn confirm_focus(&self, target: &Node) -> Result<()> {
-        let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
-        let bus = Dbus(&conn, WINDOW);
         let until = Instant::now() + TIMEOUT * 3;
-        wait_for_focus(target, until, || Some(bus.keyboard_focus(until)?.node))
+        self.with_text_bus(|bus| wait_for_focus(target, until, || Some(bus.keyboard_focus(until)?.node)))
     }
 
     pub(crate) fn before_tab(&self, window: &str, target: Option<&Node>) -> Result<Focus> {
-        let focus = self.with_bus(|bus| Some(bus.keyboard_focus(Instant::now() + TIMEOUT * 3)))
-            .flatten().ok_or_else(changed)?;
+        let focus = self.with_text_bus(|bus| bus.keyboard_focus(Instant::now() + TIMEOUT * 3).ok_or_else(changed))?;
         check_target(window, target, &focus.window, &focus.node)?;
         Ok(focus)
     }
 
     pub(crate) fn after_tab(&self, from: Focus) -> Result<Node> {
-        let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
-        let bus = Dbus(&conn, WINDOW);
         let until = Instant::now() + TIMEOUT * 3;
-        tab_destination(from, until, || bus.keyboard_focus(until))
+        self.with_text_bus(|bus| tab_destination(from, until, || bus.keyboard_focus(until)))
     }
 
     pub(crate) fn return_before_unicode(
         &self, window: &str, target: Option<&Node>, tap: impl FnOnce() -> Result<()>,
     ) -> Result<Node> {
-        let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
-        line_break(&Dbus(&conn, WINDOW), window, target, tap)
+        self.with_text_bus(|bus| line_break(bus, window, target, tap))
     }
 
     pub(crate) fn ascii_before_unicode(
         &self, window: &str, target: Option<&Node>, length: usize, send: impl FnOnce() -> Result<()>,
     ) -> Result<Node> {
-        let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
-        ascii_prefix(&Dbus(&conn, WINDOW), window, target, length, send)
+        self.with_text_bus(|bus| ascii_prefix(bus, window, target, length, send))
     }
 
     pub(crate) fn insert_unicode(
         &self, window: &str, target: Option<&Node>, text: &str, more: bool, check: impl Fn() -> Result<()>,
         paste: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
-        // Pin this connection but release the Access mutex. Paste itself asks Access about terminals.
-        let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
-        insert(&Dbus(&conn, WINDOW), window, target, text, more, check, paste)
+        self.with_text_bus(|bus| insert(bus, window, target, text, more, check, paste))
     }
 }
 
@@ -359,8 +356,9 @@ fn line_break(bus: &impl Editor, window: &str, target: Option<&Node>, tap: impl 
             if now.window != before.window {
                 return Err(Error::Unable(UNCONFIRMED.into()));
             }
+            // Some bridges report the new character count before moving the caret past the newline.
             if now.node != before.node || (before.multiline &&
-                matches!((before.position, now.position), (Some((_, a)), Some((_, b))) if b > a)) {
+                matches!((before.position, now.position), (Some((i, a)), Some((j, b))) if j > i && b > a)) {
                 return Ok(now.node);
             }
         }
@@ -638,14 +636,16 @@ mod tests {
     #[test]
     fn delayed_ascii_and_return_must_each_finish_before_chinese_is_inserted() {
         let at = |n| Some(Field { multiline: true, position: Some((2 + n, 5 + n)), ..field() });
+        let line_without_caret = Some(Field { multiline: true, position: Some((7, 11)), ..field() });
         let bus = Mock::new([
             at(0), at(0), at(2), at(5), // Hello arrives as He and llo
-            at(5), at(5), at(6),        // Return
+            at(5), at(5), // Return, with the caret lagging behind the count for several probes
+            line_without_caret.clone(), line_without_caret.clone(), line_without_caret, at(6),
             at(6), at(6), at(8),        // 你好
         ]);
         let here = ascii_prefix(&bus, "", None, "Hello".len(), || Ok(())).unwrap();
         let next = line_break(&bus, "", Some(&here), || {
-            assert_eq!(bus.readings.borrow().len(), 5);
+            assert_eq!(bus.readings.borrow().len(), 8);
             Ok(())
         }).unwrap();
         insert(&bus, "", Some(&next), "你好", false, || Ok(()), |_| panic!("unexpected paste")).unwrap();
