@@ -283,7 +283,9 @@
    "busy": false,
    "current": "0.2.6",
    "note": "",
-   "tone": ""
+   "tone": "",
+   "title": "Check for updates",
+   "pick": true
   }
  }
 }

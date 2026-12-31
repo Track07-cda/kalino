@@ -265,8 +265,8 @@ impl CoreState {
 
 /// What the tray icon shows, from where things stand: whether the user is heard (asked to be, or always), whether a
 /// core is connected (it listens on /mic), and the core's last status (/show): its line, in the user's language, and
-/// its state, the line's id (CoreState); and the later version the core's update names (bridge::newer), empty while
-/// it names none. As the Mac agent's MenuState (client/mac/Sources/KalinoCore/TriggerKey.swift).
+/// its state, the line's id (CoreState); and the item that updates Kalino as the core names it (bridge::update). As
+/// the Mac agent's MenuState (client/mac/Sources/KalinoCore/TriggerKey.swift).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuState {
     pub listening: bool,
@@ -274,13 +274,28 @@ pub struct MenuState {
     pub connected: bool,
     pub status: String,
     pub state: String,
-    pub newer: String,
+    pub update: Update,
+}
+
+/// The item that updates Kalino as the core's update names it: its words (the window's and the Mac's menu bar's),
+/// whether picking it does anything, and this version; before the core has said, a look for one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Update {
+    pub title: String,
+    pub pick: bool,
+    pub current: String,
+}
+
+impl Default for Update {
+    fn default() -> Update {
+        Update { title: String::new(), pick: true, current: String::new() }
+    }
 }
 
 impl MenuState {
     pub fn new(listening: bool, always: bool, connected: bool, status: &str, state: &str) -> MenuState {
         MenuState { listening, always, connected, state: state.into(),
-                    status: if CoreState::idle(state) { String::new() } else { status.into() }, newer: String::new() }
+                    status: if CoreState::idle(state) { String::new() } else { status.into() }, update: Update::default() }
     }
 
     pub fn hears(&self) -> bool {
@@ -329,13 +344,12 @@ impl MenuState {
         [core, heard, self.status.clone()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(&t(", "))
     }
 
-    /// The menu's item that updates Kalino: to the later version the core names, else a look for one.
-    pub fn update_title(&self) -> String {
-        if self.newer.is_empty() {
-            lang::tr("Check for updates", &[])
-        } else {
-            lang::tr("Update to {version}", &[("version", &self.newer)])
-        }
+    /// The menu's item that updates Kalino: the core's words, then this version after a tab (on the right in a
+    /// Windows menu), and whether it can be picked.
+    pub fn update_item(&self) -> (String, bool) {
+        let u = &self.update;
+        let title = if u.title.is_empty() { lang::tr("Check for updates", &[]) } else { u.title.clone() };
+        (if u.current.is_empty() { title } else { format!("{title}\t{}", u.current) }, u.pick)
     }
 
     pub fn dict(&self) -> Json {

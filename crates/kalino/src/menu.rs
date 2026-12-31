@@ -387,7 +387,26 @@ impl<P> Providers<P> {
                   "models": self.models(&using)?, "groups": groups,
                   "speech": {"use": hearing_of(&self.store)?, "providers": speech},
                   "update": {"version": self.newer, "busy": self.updating, "current": update::VERSION,
-                             "note": self.update_said.0, "tone": self.update_said.1}}))
+                             "note": self.update_said.0, "tone": self.update_said.1, "title": self.update_title(),
+                             "pick": self.update_picks()}}))
+    }
+
+    /// What the item that updates Kalino says, in the window, the menu bar and the tray alike: an update under way (what
+    /// it said so far), the later version it would put in place, that this is the newest once a look found so, else a
+    /// look for one.
+    fn update_title(&self) -> String {
+        if self.updating {
+            return if self.update_said.0.is_empty() { tr("Updating…", &[]) } else { self.update_said.0.clone() };
+        }
+        if !self.newer.is_empty() {
+            return tr("Update to {version}", &[("version", &self.newer)]);
+        }
+        tr(if self.update_said.1 == "ok" { "Up to date" } else { "Check for updates" }, &[])
+    }
+
+    /// Whether picking the item does anything: not while an update is under way, nor once a look found this the newest.
+    fn update_picks(&self) -> bool {
+        !self.updating && (!self.newer.is_empty() || self.update_said.1 != "ok")
     }
 
     /// A provider as the menu shows it, a model's or a way of hearing: its name, what it still needs (or its sign-in, or
@@ -486,14 +505,14 @@ impl<P> Providers<P> {
         Ok(tr("{fields} not set", &[("fields", &kalino_base::lang::listed(&titles))]))
     }
 
-    /// The last word on what happened, in its tone ("ok", "wait", "error" or none): said in the run's lines and in the
-    /// desktop's chat too; then the menu, as it stands now, to the desktop's.
     /// What a check or update from the menu says: in the update row, and as any note is said.
     fn said_on_update(&mut self, note: &str, tone: &str) {
         self.update_said = (note.to_string(), tone.to_string());
         self.post(note, tone);
     }
 
+    /// The last word on what happened, in its tone ("ok", "wait", "error" or none): said in the run's lines and in the
+    /// desktop's chat too; then the menu, as it stands now, to the desktop's.
     fn post(&mut self, note: &str, tone: &str) {
         self.note = note.to_string();
         self.tone = if note.is_empty() { String::new() } else { tone.to_string() };

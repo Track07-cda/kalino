@@ -56,15 +56,28 @@ public enum Setting {
     }
 }
 
-/// Kalino's update as a providers message names it (protocol/schema.json, status's update).
-public enum Update {
-    /// The later version the message names, which the menu's item updates to: empty where it names none; nil for a
-    /// message that is no providers message.
-    public static func newer(_ message: [String: Any]) -> String? {
+/// The item that updates Kalino as a providers message names it (protocol/schema.json, status's update): its words
+/// (the window's and the tray's), whether picking it does anything, and this version; before the core has said, a
+/// look for one. As the Rust agents' (hand::Update, bridge::update).
+public struct Update: Equatable {
+    public var title: String
+    public var pick: Bool
+    public var current: String
+
+    public init(title: String = "", pick: Bool = true, current: String = "") {
+        self.title = title
+        self.pick = pick
+        self.current = current
+    }
+
+    /// The one the message names: a look for one where it names none; nil for a message that is no providers message.
+    public static func of(_ message: [String: Any]) -> Update? {
         guard let status = message[Shown.providers.rawValue] as? [String: Any] else {
             return nil
         }
-        return (status["update"] as? [String: Any])?["version"] as? String ?? ""
+        let u = status["update"] as? [String: Any] ?? [:]
+        return Update(title: u["title"] as? String ?? "", pick: u["pick"] as? Bool ?? true,
+                      current: u["current"] as? String ?? "")
     }
 }
 

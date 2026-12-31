@@ -52,7 +52,7 @@ use crate::desktop::Desktop;
 use crate::display::{self, Display, DISPLAY, DISPLAYS, FOLLOW, FRONT_DISPLAY, ISLAND, SWITCH};
 use crate::duplex;
 use crate::frame::{changed_tiles, rgb_sum, strip, tile_grid, written, Frame, Region};
-use crate::hand::{obj, Ear, Hand, MenuState};
+use crate::hand::{obj, Ear, Hand, MenuState, Update};
 use crate::http::{Request, Response, Writer};
 use crate::inbox::Inbox;
 use crate::lang;
@@ -155,7 +155,7 @@ pub struct Agent {
     /// Called when what the tray icon shows may have changed (menu_state()), on the changer's thread.
     pub on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     shown: Mutex<(String, String, i64)>,  // the core's last status line (/show), its state id, the open /mic streams
-    newer: Mutex<String>,                 // the later version the core's update names (/show's providers)
+    update: Mutex<Update>,                // the item that updates Kalino, as the core names it (/show's providers)
     eyes: Arc<Eyes>,                      // how the waits after an action see the screen
     work: Mutex<Work>,                    // one action or reading at a time, in the order they come
     state: Mutex<State>,
@@ -261,7 +261,7 @@ impl Agent {
             catcher: SignInCatch::new(),
             on_change: Mutex::new(None),
             shown: Mutex::new((String::new(), String::new(), 0)),
-            newer: Mutex::new(String::new()),
+            update: Mutex::default(),
             work: Mutex::new(Work { sent: None, next_picture: start.rem_euclid(1 << 30) + 1 }),
             state: Mutex::new(State::default()),
             in_use: Mutex::new(None),
@@ -288,15 +288,15 @@ impl Agent {
     pub fn menu_state(&self) -> MenuState {
         let (line, state, streams) = self.shown.lock().unwrap().clone();
         let mut s = MenuState::new(self.ear.listening(), self.ear.always(), streams > 0, &line, &state);
-        s.newer = self.newer.lock().unwrap().clone();
+        s.update = self.update.lock().unwrap().clone();
         s
     }
 
     /// The core's status line from an overlay message, when it carries one (a subtitle or a conversation line does
-    /// not); the later version its update names from a providers message.
+    /// not); the item that updates Kalino from a providers message.
     fn remember(&self, what: &Json) {
-        if let Some(version) = bridge::newer(what) {
-            let other = std::mem::replace(&mut *self.newer.lock().unwrap(), version.clone()) != version;
+        if let Some(update) = bridge::update(what) {
+            let other = std::mem::replace(&mut *self.update.lock().unwrap(), update.clone()) != update;
             if other {
                 self.changed();
             }

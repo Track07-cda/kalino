@@ -289,14 +289,14 @@ describe("the window", () => {
     show(sample("show-providers-updating"));
     expect(item().querySelector(".grow")?.textContent).toBe("Checking for updates…");
     expect(item().disabled).toBe(true);
-    const ended = (note: string, tone: P.Tone) => {
+    const ended = (note: string, tone: P.Tone, title: string, pick: boolean) => {
       const s = sample<P.Providers>("show-providers");
-      show({ providers: { ...s.providers, update: { ...s.providers.update!, note, tone } } });
+      show({ providers: { ...s.providers, update: { ...s.providers.update!, note, tone, title, pick } } });
     };
-    ended("Kalino 0.2.6 is up to date", "ok");
+    ended("Kalino 0.2.6 is up to date", "ok", "Up to date", false);
     expect(item().querySelector(".grow")?.textContent).toBe("Up to date");            // nothing more to do: grey
     expect(item().disabled).toBe(true);
-    ended("Kalino could not be updated: no network", "error");
+    ended("Kalino could not be updated: no network", "error", "Check for updates", true);
     expect(item().disabled).toBe(false);                                               // try again, told why not
     expect(item().closest(".setting")?.querySelector(".note")?.textContent).toBe("Kalino could not be updated: no network");
   });

@@ -227,7 +227,9 @@
    "busy": true,
    "current": "0.2.6",
    "note": "Checking for updates…",
-   "tone": "wait"
+   "tone": "wait",
+   "title": "Checking for updates…",
+   "pick": false
   }
  }
 }

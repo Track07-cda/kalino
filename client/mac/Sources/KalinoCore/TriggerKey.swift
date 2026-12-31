@@ -286,15 +286,14 @@ public enum CoreState: String, CaseIterable {
 
 /// What the menu bar shows, from where things stand: whether the user is heard (asked to be, or always), whether a
 /// core is connected (it listens on /mic), and the core's last status (/show): its line, in the user's language,
-/// and its state, the line's id (CoreState); and the later version the core's update names (Update.newer), empty
-/// while it names none.
+/// and its state, the line's id (CoreState); and the item that updates Kalino as the core names it (Update.of).
 public struct MenuState {
     public var listening: Bool
     public var always: Bool
     public var connected: Bool
     public var status: String
     public var state: String
-    public var newer = ""
+    public var update = Update()
 
     public init(listening: Bool, always: Bool, connected: Bool, status: String, state: String = "") {
         self.listening = listening
@@ -333,9 +332,9 @@ public struct MenuState {
         return parts.joined(separator: Lang.tr(", "))
     }
 
-    /// The menu's item that updates Kalino: to the later version the core names, else a look for one.
+    /// The menu's item that updates Kalino: the core's words, a look for one before it has said.
     public var updateTitle: String {
-        newer.isEmpty ? Lang.tr("Check for updates") : Lang.tr("Update to {version}", ["version": newer])
+        update.title.isEmpty ? Lang.tr("Check for updates") : update.title
     }
 
     public func dict() -> [String: Any] {

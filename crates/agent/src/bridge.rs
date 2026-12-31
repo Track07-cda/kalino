@@ -6,6 +6,7 @@
 //! messages go to the page as they are, in order, and with them the agent's own (ShowLog, showing). The page's files
 //! come from one folder (folder, page_file), and from nowhere else.
 
+use crate::hand::Update;
 use crate::wire::Json;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -105,11 +106,13 @@ pub fn at_default(message: &Json, name: &str) -> bool {
     item.is_some_and(|i| i.get("value").is_some() && i.get("value") == i.get("default"))
 }
 
-/// The later version a providers message names for Kalino's update (protocol/schema.json, status's update), which its
-/// item updates to: empty where it names none; None for a message that is no providers message.
-pub fn newer(message: &Json) -> Option<String> {
-    let status = message.get(Shown::Providers.name())?;
-    Some(status.get("update").and_then(|u| u.get("version")).and_then(Value::as_str).unwrap_or("").to_string())
+/// The item that updates Kalino as a providers message names it (protocol/schema.json, status's update): a look for
+/// one where it names none; None for a message that is no providers message.
+pub fn update(message: &Json) -> Option<Update> {
+    let u = message.get(Shown::Providers.name())?.get("update");
+    let text = |k: &str| u.and_then(|u| u.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
+    Some(Update { title: text("title"), pick: u.and_then(|u| u.get("pick")).and_then(Value::as_bool).unwrap_or(true),
+                  current: text("current") })
 }
 
 /// The event that has the core keep a setting at `value` (protocol/schema.json, configure).

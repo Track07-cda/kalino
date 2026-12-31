@@ -351,7 +351,7 @@ public final class Agent {
     private var status = ""                    // the core's last status line (/show)
     private var statusID = ""                  // its id (CoreState)
     private var micStreams = 0                 // open /mic streams: a core is listening
-    private var newer = ""                     // the later version the core's update names (/show's providers)
+    private var update = Update()              // the item that updates Kalino, as the core names it (/show's providers)
     private let lock = NSLock()                // one action or reading at a time, in the order they come
     private let readings = Readings()          // the controls read, one at a time
     /// How long an answer waits for its reading of the controls at most (Controls.longest; shorter in a test).
@@ -377,19 +377,19 @@ public final class Agent {
 
     /// What the menu bar shows (GET /state answers it too).
     public func menuState() -> MenuState {
-        let (line, id, streams, version) = shownLock.withLock { (status, statusID, micStreams, newer) }
+        let (line, id, streams, named) = shownLock.withLock { (status, statusID, micStreams, update) }
         var s = MenuState(listening: ear.listening, always: ear.always, connected: streams > 0, status: line, state: id)
-        s.newer = version
+        s.update = named
         return s
     }
 
     /// The core's status line from an overlay message, when it carries one (a subtitle or a conversation line does
-    /// not); the later version its update names from a providers message.
+    /// not); the item that updates Kalino from a providers message.
     func remember(_ what: [String: Any]) {
-        if let version = Update.newer(what) {
+        if let named = Update.of(what) {
             let other = shownLock.withLock { () -> Bool in
-                defer { newer = version }
-                return newer != version
+                defer { update = named }
+                return update != named
             }
             if other {
                 onChange?()

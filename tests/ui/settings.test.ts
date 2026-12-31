@@ -35,10 +35,9 @@ describe("the settings", () => {
 
   it("say them in the user's language, from the host's lines", () => {
     (globalThis as { kalino?: unknown }).kalino = {
-      lang: "xx", texts: { "Model: {name}": "MODEL {name}", "Check for updates": "UPDATE" }, send() {}, on() {},
+      lang: "xx", texts: { "Model: {name}": "MODEL {name}" }, send() {}, on() {},
     };
     expect(card(status)[0].text).toBe(`MODEL ${status.name}`);
-    expect(update(status)?.text).toBe("UPDATE");
   });
 
   it("list the models under their providers, and picking one uses it", () => {
@@ -79,21 +78,23 @@ describe("the settings", () => {
     expect(changes(providers.server, { url: "" })).toEqual({ url: "" });       // a value may be emptied; a secret not
   });
 
-  it("offer Kalino's update, and say so while one is under way", () => {
+  it("offer Kalino's update in the core's words, to pick while the core says it does something", () => {
     const item = update(status);
     expect(item?.text).toBe("Check for updates");
     expect(checked(item?.event)).toEqual(sample("event-update"));
-    const newer = updating.update?.version ?? "";
-    expect(newer).not.toBe("");
-    const at = (u: Partial<P.Status["update"]>) => update({ ...status, update: { ...status.update!, ...u } });
-    expect(at({ version: newer })?.text).toBe(`Update to ${newer}`);
-    expect(update(sample<P.Providers>("show-providers-newer").providers)?.newer).toBe(true);      // the daily look's
+    expect(update(sample<P.Providers>("show-providers-newer").providers))                   // the daily look's
+      .toMatchObject({ text: "Update to 0.3.0", newer: true, event: { kind: "update" } });
     expect(update(updating)).toEqual({ text: "Checking for updates…", newer: false, busy: true, event: null,
                                        version: "0.2.6", error: "" });                  // what is under way, said
-    expect(at({ note: "Kalino 0.2.6 is up to date", tone: "ok" })).toMatchObject({ text: "Up to date", event: null });
+    const at = (u: Partial<P.Status["update"]>) => update({ ...status, update: { ...status.update!, ...u } });
+    expect(at({ note: "Kalino 0.2.6 is up to date", tone: "ok", title: "Up to date", pick: false }))
+      .toMatchObject({ text: "Up to date", event: null });
     expect(at({ note: "Kalino could not be updated: no network", tone: "error" }))   // another try, and why not
       .toMatchObject({ text: "Check for updates", event: { kind: "update" }, error: "Kalino could not be updated: no network" });
     expect(item?.version).toBe("0.2.6");                                              // this version, always
+    const { title: _t, pick: _p, ...older } = status.update!;                        // an older core
+    expect(update({ ...status, update: older as P.Status["update"] }))
+      .toMatchObject({ text: "Check for updates", event: { kind: "update" } });
     expect(update({ ...status, update: undefined })).toBeNull();
     expect(update(null)).toBeNull();
   });

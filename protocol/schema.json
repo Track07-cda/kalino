@@ -280,10 +280,20 @@
       "busy",
       "current",
       "note",
-      "tone"
+      "tone",
+      "title",
+      "pick"
      ],
      "additionalProperties": false,
      "properties": {
+      "title": {
+       "type": "string",
+       "description": "what the item that updates Kalino says, in the user's language, in the window, the menu bar and the tray alike"
+      },
+      "pick": {
+       "type": "boolean",
+       "description": "whether picking the item does anything: not while an update is under way, nor once a look found this the newest"
+      },
       "version": {
        "type": "string",
        "description": "a later version than this one, seen by the daily look at the releases or found by an update that could not put it in place itself; empty when none"

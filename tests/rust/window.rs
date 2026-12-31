@@ -1,6 +1,7 @@
 //! What passes between the agent and its window's library, read back as it was written; the two layouts where the
 //! page names them and where they open; the tray's menu.
 use super::*;
+use crate::hand::Update;
 use std::path::Path;
 
 #[test]
@@ -53,10 +54,14 @@ fn the_menu_says_how_things_stand_and_each_item_has_its_id() {
     assert_eq!(named(item::ALWAYS, false)["checked"], json!(true));
     assert_eq!(named(item::SHOW, false)["label"], "Show window");
     assert_eq!(named(item::SHOW, true)["label"], "Hide window");
-    assert_eq!(named(item::UPDATE, false)["label"], "Check for updates");
-    let newer = MenuState { newer: "0.3.0".into(), ..s.clone() };
-    let update = menu(&newer, false).into_iter().find(|i| i["id"] == json!(item::UPDATE)).unwrap();
-    assert_eq!(update["label"], "Update to 0.3.0", "the later version the core names");
+    assert_eq!(named(item::UPDATE, false)["label"], "Check for updates", "before the core has said");
+    let told = |title: &str, pick: bool| MenuState { update: Update { title: title.into(), pick, current: "0.2.6".into() },
+                                                     ..s.clone() };
+    let update = menu(&told("Update to 0.3.0", true), false).into_iter().find(|i| i["id"] == json!(item::UPDATE));
+    assert_eq!(update.unwrap()["label"], "Update to 0.3.0\t0.2.6", "the core's words, this version on the right");
+    let latest = menu(&told("Up to date", false), false);
+    assert!(latest.iter().all(|i| i["id"] != json!(item::UPDATE)), "nothing to pick: a line to read");
+    assert!(latest.iter().any(|i| i["label"] == json!("Up to date\t0.2.6") && i.get("id").is_none()));
 }
 
 #[test]

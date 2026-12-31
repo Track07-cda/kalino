@@ -120,14 +120,16 @@ fn each_sample_goes_where_it_belongs() {
     }
 }
 
-/// The later version a providers message names for Kalino's update, which the tray's item updates to: empty where it
-/// names none; none from a message that is no providers message.
+/// The item that updates Kalino as a providers message names it: its words, whether it can be picked, and this
+/// version; a look for one where it names none; none from a message that is no providers message.
 #[test]
-fn the_later_version_is_the_one_the_providers_message_names() {
-    assert_eq!(newer(&sample("show-providers")), Some(String::new()));
-    assert_eq!(newer(&sample("show-providers-newer")), Some("0.3.0".to_string()));
-    assert_eq!(newer(&sample("show-state-acting")), None);
-    assert_eq!(newer(&object(r#"{"providers": {}}"#)), Some(String::new()), "a core with no item that updates");
+fn the_update_item_is_the_one_the_providers_message_names() {
+    let item = |title: &str, pick: bool| Some(Update { title: title.into(), pick, current: "0.2.6".into() });
+    assert_eq!(update(&sample("show-providers")), item("Check for updates", true));
+    assert_eq!(update(&sample("show-providers-newer")), item("Update to 0.3.0", true));
+    assert_eq!(update(&sample("show-providers-updating")), item("Checking for updates…", false));
+    assert_eq!(update(&sample("show-state-acting")), None);
+    assert_eq!(update(&object(r#"{"providers": {}}"#)), Some(Update::default()), "a core with no item that updates");
 }
 
 #[test]

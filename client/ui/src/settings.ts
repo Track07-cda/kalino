@@ -113,25 +113,16 @@ export function save(p: P.Provider, typed: Typed): P.Set | null {
   return Object.keys(set).length ? { kind: "set", provider: p.id, set } : null;
 }
 
-/** Kalino's update, where the core says it can update it: what the item says, and the event while it can be picked
- *  (none while an update is under way). Null from a core that does not say. */
+/** The update item as the core words it (an older core's: a look for one); null where the core says nothing. */
 export function update(status: P.Status | null):
     { text: string; newer: boolean; busy: boolean; event: P.Update | null; version: string; error: string } | null {
   const u = status?.update;
   if (!u) {
     return null;
   }
-  const at = { version: u.current, error: u.tone === "error" ? u.note : "", busy: u.busy };
-  if (u.busy) {
-    return { ...at, text: u.note || tr("Updating…"), newer: false, event: null };
-  }
-  if (u.version) {
-    return { ...at, text: tr("Update to {version}", { version: u.version }), newer: true, event: { kind: "update" } };
-  }
-  if (u.tone === "ok") {                                   // looked, and this is the newest: nothing more to do here
-    return { ...at, text: tr("Up to date"), newer: false, event: null };
-  }
-  return { ...at, text: tr("Check for updates"), newer: false, event: { kind: "update" } };
+  return { text: u.title || tr("Check for updates"), newer: !!u.version && !u.busy, busy: u.busy,
+           event: (u.pick ?? !u.busy) ? { kind: "update" } : null,
+           version: u.current, error: u.tone === "error" ? u.note : "" };
 }
 
 /** A folder setting's folder chosen in the system's chooser, opened at the one it has: the app sends the folder chosen

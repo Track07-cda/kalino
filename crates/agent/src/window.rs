@@ -323,13 +323,14 @@ pub mod item {
 }
 
 /// The tray's menu as things stand (`s`), with the window shown or not: Settings…, how things stand (a line to read),
-/// listening all the time, stopping what is under way, the window, updating (to the later version the core names,
-/// where it names one) and quitting; each {"id", "label"}, with
+/// listening all the time, stopping what is under way, the window, updating (as the core words it, a line to read
+/// where picking it does nothing) and quitting; each {"id", "label"}, with
 /// "checked" for one that is on or off, no id for the line to read, and {"separator": true} between groups. The lines
 /// are the Mac's menu bar's.
 pub fn menu(s: &MenuState, shown: bool) -> Vec<Value> {
     let tr = |line: &str| lang::tr(line, &[]);
     let between = json!({"separator": true});
+    let (update, pick) = s.update_item();
     vec![
         json!({"id": item::SETTINGS, "label": tr("Settings…")}),
         json!({"label": s.line()}),
@@ -339,7 +340,7 @@ pub fn menu(s: &MenuState, shown: bool) -> Vec<Value> {
         between.clone(),
         json!({"id": item::SHOW, "label": tr(if shown { "Hide window" } else { "Show window" })}),
         between,
-        json!({"id": item::UPDATE, "label": s.update_title()}),
+        if pick { json!({"id": item::UPDATE, "label": update}) } else { json!({"label": update}) },
         json!({"id": item::QUIT, "label": tr("Quit Kalino")}),
     ]
 }

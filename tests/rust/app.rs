@@ -171,8 +171,8 @@ fn the_tray_menu_does_what_it_says() {
     assert!(!w.app.shown());
 }
 
-/// The core's providers message names a later version: the tray's item updates to it, and says so; named no more,
-/// it looks for one again.
+/// The tray's item that updates Kalino says what the core's providers message says, this version beside it: to the
+/// later version it names, and a look for one once it names none.
 #[test]
 fn the_tray_names_the_later_version_the_core_names() {
     let w = window();
@@ -185,12 +185,12 @@ fn the_tray_names_the_later_version_the_core_names() {
         m.as_array()?.iter().find(|i| i["id"] == json!(item::UPDATE)).map(|i| i["label"].clone())
     });
     show("show-providers-newer");
-    assert_eq!(update(w.commands()), Some(json!("Update to 0.3.0")));
-    assert_eq!(w.agent.menu_state().newer, "0.3.0");
+    assert_eq!(update(w.commands()), Some(json!("Update to 0.3.0\t0.2.6")));
+    assert_eq!(w.agent.menu_state().update.title, "Update to 0.3.0");
     show("show-state-acting");
-    assert_eq!(w.agent.menu_state().newer, "0.3.0", "a state leaves it as it is");
+    assert_eq!(w.agent.menu_state().update.title, "Update to 0.3.0", "a state leaves it as it is");
     show("show-providers");
-    assert_eq!(update(w.commands()), Some(json!("Check for updates")));
+    assert_eq!(update(w.commands()), Some(json!("Check for updates\t0.2.6")));
 }
 
 #[cfg(unix)]

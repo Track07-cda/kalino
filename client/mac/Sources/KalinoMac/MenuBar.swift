@@ -224,8 +224,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
         add(Lang.tr("Change shortcut…"), #selector(changeKey))
         add(Lang.tr("Reset shortcut"), #selector(resetKey))
         menu.addItem(.separator())
-        add(s.updateTitle, #selector(updateKalino)).image = NSImage(systemSymbolName: "arrow.down.circle",
-                                                                  accessibilityDescription: nil)
+        let update = add(s.updateTitle, #selector(updateKalino))
+        update.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
+        update.subtitle = s.update.current.isEmpty ? nil : s.update.current      // this version, as the window's row
+        if !s.update.pick {
+            update.action = nil                                                   // nothing to do now: grey
+        }
         add(Lang.tr("Quit Kalino"), #selector(quit))
     }
 

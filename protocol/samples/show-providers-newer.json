@@ -227,7 +227,9 @@
    "busy": false,
    "current": "0.2.6",
    "note": "",
-   "tone": ""
+   "tone": "",
+   "title": "Update to 0.3.0",
+   "pick": true
   }
  }
 }
