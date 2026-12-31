@@ -351,6 +351,13 @@ impl Wayland {
         }
     }
 
+    /// Input of Kalino's own just now that the portal did not carry: the idle monitor's answer to it is not the user's.
+    fn own_input(&self) {
+        let now = Instant::now();
+        *self.sent.lock().unwrap() = now;
+        *self.pointed.lock().unwrap() = now;
+    }
+
     /// Leave keysyms and navigation to the portal. Only a field known to lack direct insertion needs a paste.
     fn type_text(&self, s: &Session, a: &Action, text: &str, mut next: Target) -> Result<Target, Error> {
         let check = || {
@@ -389,8 +396,11 @@ impl Wayland {
                     }
                 }
                 Typed::Text(t) => {
-                    self.access.insert_unicode(&a.window, target.as_ref(), &t, before_unicode, check,
-                        |verify| self.paste(s, &t, verify))?;
+                    self.own_input();                   // an AT-SPI write is Kalino's input, not the user's hand
+                    let done = self.access.insert_unicode(&a.window, target.as_ref(), &t, before_unicode, check,
+                        |verify| self.paste(s, &t, verify));
+                    self.own_input();
+                    done?;
                 }
             }
             next = target.map_or(Target::Current, Target::Field);
