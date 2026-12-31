@@ -3,6 +3,7 @@
 //! (client/mac/Sources/KalinoCore/Child.swift).
 
 use crate::bridge::CORE_LINES;
+use crate::folder;
 use crate::lang;
 use crate::parent::PARENT;
 use std::io::Read;
@@ -198,7 +199,7 @@ impl Inner {
             if self.state.lock().unwrap().stopping {
                 return;
             }
-            if !runnable(&self.program) {
+            if !folder::runnable(&self.program) {
                 let path = self.program.display().to_string();
                 {
                     let mut s = self.state.lock().unwrap();
@@ -296,8 +297,8 @@ pub fn core(named: Option<&str>, program: &Path, home: &Path) -> PathBuf {
             all.push(top.join("bin").join(exe));
         }
     }
-    all.push(home.join(".local").join("bin").join(exe));
-    all.iter().find(|p| runnable(p)).unwrap_or(&all[0]).clone()
+    all.push(folder::user_bin(home).join(exe));
+    all.iter().find(|p| folder::runnable(p)).unwrap_or(&all[0]).clone()
 }
 
 /// The core's flags for the agent it is to use (crates/kalino/src/cli.rs: AGENT), its URL and its token's file.
@@ -308,16 +309,6 @@ pub fn arguments(url: &str, token_file: &str) -> Vec<String> {
     vec!["start".into(), AGENT_FLAGS[0].into(), url.into(), AGENT_FLAGS[1].into(), token_file.into()]
 }
 
-#[cfg(unix)]
-fn runnable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn runnable(p: &Path) -> bool {
-    p.is_file()
-}
 
 const TERM: i32 = 15;
 const KILL: i32 = 9;

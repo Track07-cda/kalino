@@ -111,19 +111,23 @@ export function save(p: P.Provider, typed: Typed): P.Set | null {
 
 /** Kalino's update, where the core says it can update it: what the item says, and the event while it can be picked
  *  (none while an update is under way). Null from a core that does not say. */
-export function update(status: P.Status | null): { text: string; newer: boolean; event: P.Update | null } | null {
+export function update(status: P.Status | null):
+    { text: string; newer: boolean; busy: boolean; event: P.Update | null; version: string; error: string } | null {
   const u = status?.update;
   if (!u) {
     return null;
   }
+  const at = { version: u.current, error: u.tone === "error" ? u.note : "", busy: u.busy };
   if (u.busy) {
-    return { text: tr("Updating…"), newer: false, event: null };
+    return { ...at, text: u.note || tr("Updating…"), newer: false, event: null };
   }
-  return {
-    text: u.version ? tr("Update to {version}", { version: u.version }) : tr("Check for updates"),
-    newer: !!u.version,
-    event: { kind: "update" },
-  };
+  if (u.version) {
+    return { ...at, text: tr("Update to {version}", { version: u.version }), newer: true, event: { kind: "update" } };
+  }
+  if (u.tone === "ok") {                                   // looked, and this is the newest: nothing more to do here
+    return { ...at, text: tr("Up to date"), newer: false, event: null };
+  }
+  return { ...at, text: tr("Check for updates"), newer: false, event: { kind: "update" } };
 }
 
 /** A folder setting's folder chosen in the system's chooser, opened at the one it has: the app sends the folder chosen

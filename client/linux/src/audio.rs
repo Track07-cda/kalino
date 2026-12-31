@@ -4,7 +4,6 @@
 use kalino_agent_core::wire::{unable, Error};
 use std::{
     io::Read,
-    os::unix::fs::PermissionsExt,
     process::{Command, Stdio},
 };
 
@@ -74,14 +73,7 @@ const HEARD: usize = 3200; // bytes in a piece of the microphone: 0.1 s
 const PLAYED: usize = 640; // and of what plays: 20 ms, so it is there when the microphone's piece comes
 
 fn recorder() -> Option<&'static Recorder> {
-    let path = std::env::var_os("PATH")?;
-    let installed = |program: &&str| {
-        std::env::split_paths(&path).any(|d| {
-            d.join(program)
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-    };
+    let installed = |program: &&str| kalino_agent_core::folder::program_in_reach(program).is_some();
     RECORDERS.iter().find(|r| r.needs.iter().all(installed))
 }
 

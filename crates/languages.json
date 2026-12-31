@@ -605,6 +605,7 @@
       "Unpin window": "取消固定",
       "unrecognized version {version}": "无法识别版本号 {version}",
       "Unsupported language {given}: choose one of {names}": "Kalino 不支持语言 {given}：可选 {names}",
+      "Up to date": "已是最新版本",
       "Update to {version}": "更新到 {version}",
       "Updated to {version}; restarting": "已更新到 {version}，正在重启",
       "Updating Kalino to {version}…": "正在将 Kalino 更新到 {version}…",

@@ -280,7 +280,10 @@
   },
   "update": {
    "version": "",
-   "busy": false
+   "busy": false,
+   "current": "0.2.6",
+   "note": "",
+   "tone": ""
   }
  }
 }

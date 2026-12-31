@@ -161,7 +161,8 @@ function answer(e: P.Event | P.HostEvent): void {
     case "update": {
       const { note, tone, update } = sample<P.Providers>("show-providers-updating").providers;
       later(200, providers({ note, tone, update }));
-      later(3000, providers({ note: "Kalino is up to date", tone: "ok", update: { version: "", busy: false } }));
+      later(3000, providers({ note: "Kalino 0.2.6 is up to date", tone: "ok",
+                              update: { ...update!, version: "", busy: false, note: "Kalino 0.2.6 is up to date", tone: "ok" } }));
       break;
     }
     case "permissions":

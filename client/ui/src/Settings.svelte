@@ -170,11 +170,18 @@
     <section class="list general">
       {#if updating}
         <div class="setting">
-          <button class="item" disabled={!updating.event} onclick={() => updating.event && send(updating.event)}>
-            <Icon name={updating.event ? "update" : "wait"} size={14}
-                  color={updating.event ? (updating.newer ? TONES.tip.color : TONES[""].color) : TONES.wait.color}/>
-            <span>{updating.text}</span>
+          <button class="item update" disabled={!updating.event} onclick={() => updating.event && send(updating.event)}>
+            <Icon name={updating.busy ? "wait" : "update"} size={14}
+                  color={updating.busy ? TONES.wait.color : updating.newer ? TONES.tip.color : TONES[""].color}/>
+            <span class="grow">{updating.text}</span>
+            {#if updating.newer}
+              <span class="fresh" aria-hidden="true"></span>
+            {/if}
+            <span class="value">{updating.version}</span>
           </button>
+          {#if updating.error}
+            <div class="note">{updating.error}</div>
+          {/if}
         </div>
       {/if}
       <div class="setting">
@@ -345,6 +352,13 @@
     white-space: nowrap;
     font-size: 13px;
     color: var(--ink);
+  }
+  .fresh {                               /* a newer Kalino is out, as the dot on the settings button says */
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--teal);
   }
   .note {
     padding: 0 12px 9px;

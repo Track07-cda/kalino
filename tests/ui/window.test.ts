@@ -258,12 +258,23 @@ describe("the window", () => {
   it("updates Kalino, and says so while the update is under way", () => {
     show(sample("show-providers"));
     settings();
-    const item = () => all(".item").find((e) => /updat/i.test(e.textContent ?? "")) as HTMLButtonElement;
+    const item = () => document.querySelector(".item.update") as HTMLButtonElement;
     click(item());
     expect(sent).toEqual([sample("event-update")]);
+    expect(item().querySelector(".value")?.textContent).toBe("0.2.6");              // this version, beside it
     show(sample("show-providers-updating"));
-    expect(item().textContent?.trim()).toBe("Updating…");
+    expect(item().querySelector(".grow")?.textContent).toBe("Checking for updates…");
     expect(item().disabled).toBe(true);
+    const ended = (note: string, tone: P.Tone) => {
+      const s = sample<P.Providers>("show-providers");
+      show({ providers: { ...s.providers, update: { ...s.providers.update!, note, tone } } });
+    };
+    ended("Kalino 0.2.6 is up to date", "ok");
+    expect(item().querySelector(".grow")?.textContent).toBe("Up to date");            // nothing more to do: grey
+    expect(item().disabled).toBe(true);
+    ended("Kalino could not be updated: no network", "error");
+    expect(item().disabled).toBe(false);                                               // try again, told why not
+    expect(item().closest(".setting")?.querySelector(".note")?.textContent).toBe("Kalino could not be updated: no network");
   });
 
   it("marks the settings with a dot while a newer Kalino is out, its row naming it, and one click updates", () => {
@@ -274,8 +285,9 @@ describe("the window", () => {
     expect(mark().length).toBe(1);
     settings();
     expect(all("header .mark")).toEqual([]);                  // in the settings the row says it
-    const item = all(".item").find((e) => /updat/i.test(e.textContent ?? "")) as HTMLButtonElement;
-    expect(item.textContent?.trim()).toBe("Update to 0.3.0");
+    const item = document.querySelector(".item.update") as HTMLButtonElement;
+    expect(item.querySelector(".grow")?.textContent).toBe("Update to 0.3.0");
+    expect(item.querySelector(".fresh")).not.toBeNull();                               // and its own dot
     expect(item.closest(".setting")?.querySelector(".note")).toBeNull();
     click(item);
     expect(sent).toEqual([sample("event-update")]);

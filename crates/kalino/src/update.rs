@@ -244,7 +244,8 @@ pub fn apply(program: &Path, newest: &str, how: &How) -> Result<Done, String> {
         }
         How::Tool(line) => {
             let mut words = line.split(' ');
-            let mut c = Command::new(words.next().unwrap_or_default());
+            let name = words.next().unwrap_or_default();
+            let mut c = Command::new(folder::program_in_reach(name).unwrap_or_else(|| PathBuf::from(name)));
             c.args(words);
             (c, program.to_path_buf())
         }

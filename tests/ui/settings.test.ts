@@ -86,9 +86,15 @@ describe("the settings", () => {
     expect(checked(item?.event)).toEqual(sample("event-update"));
     const newer = updating.update?.version ?? "";
     expect(newer).not.toBe("");
-    expect(update({ ...status, update: { version: newer, busy: false } })?.text).toBe(`Update to ${newer}`);
+    const at = (u: Partial<P.Status["update"]>) => update({ ...status, update: { ...status.update!, ...u } });
+    expect(at({ version: newer })?.text).toBe(`Update to ${newer}`);
     expect(update(sample<P.Providers>("show-providers-newer").providers)?.newer).toBe(true);      // the daily look's
-    expect(update(updating)).toEqual({ text: "Updating…", newer: false, event: null });
+    expect(update(updating)).toEqual({ text: "Checking for updates…", newer: false, busy: true, event: null,
+                                       version: "0.2.6", error: "" });                  // what is under way, said
+    expect(at({ note: "Kalino 0.2.6 is up to date", tone: "ok" })).toMatchObject({ text: "Up to date", event: null });
+    expect(at({ note: "Kalino could not be updated: no network", tone: "error" }))   // another try, and why not
+      .toMatchObject({ text: "Check for updates", event: { kind: "update" }, error: "Kalino could not be updated: no network" });
+    expect(item?.version).toBe("0.2.6");                                              // this version, always
     expect(update({ ...status, update: undefined })).toBeNull();
     expect(update(null)).toBeNull();
   });

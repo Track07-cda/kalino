@@ -145,6 +145,8 @@ pub struct Providers<P> {
     /// (empty before), and whether Kalino is being updated
     pub newer: String,
     pub updating: bool,
+    /// what the last check or update from the menu said (under way, done, why not) and its tone, for the update row
+    pub update_said: (String, String),
     /// what asks the releases for the newest version, the file the daily look keeps what it saw in, whether it is
     /// looking now, and whether check_updates was turned on since it last looked
     ask: Ask,
@@ -219,7 +221,7 @@ impl<P> Providers<P> {
         let mut menu = Providers { store: store.into(), plan_store: plan_store.into(), settings: all_settings(store)?,
                                    given: Map::new(), choices: Map::new(), email: String::new(), note: String::new(),
                                    tone: String::new(), known: (String::new(), Cfg::new()), newer: String::new(),
-                                   updating: false, signin: None, plan: Plan::default(), desk: None, none: None,
+                                   updating: false, update_said: (String::new(), String::new()), signin: None, plan: Plan::default(), desk: None, none: None,
                                    left_model: false, heard_as: hearing_of(store).unwrap_or_default(),
                                    tried: Arc::new(|kind: &str, store: &Path| {
                                        crate::hearing::recognizer_of(kind, store, crate::hearing::TRIED_WAITS)
@@ -384,7 +386,8 @@ impl<P> Providers<P> {
         Ok(json!({"use": using, "name": said, "note": self.note, "tone": self.tone, "account": account,
                   "models": self.models(&using)?, "groups": groups,
                   "speech": {"use": hearing_of(&self.store)?, "providers": speech},
-                  "update": {"version": self.newer, "busy": self.updating}}))
+                  "update": {"version": self.newer, "busy": self.updating, "current": update::VERSION,
+                             "note": self.update_said.0, "tone": self.update_said.1}}))
     }
 
     /// A provider as the menu shows it, a model's or a way of hearing: its name, what it still needs (or its sign-in, or
@@ -485,6 +488,12 @@ impl<P> Providers<P> {
 
     /// The last word on what happened, in its tone ("ok", "wait", "error" or none): said in the run's lines and in the
     /// desktop's chat too; then the menu, as it stands now, to the desktop's.
+    /// What a check or update from the menu says: in the update row, and as any note is said.
+    fn said_on_update(&mut self, note: &str, tone: &str) {
+        self.update_said = (note.to_string(), tone.to_string());
+        self.post(note, tone);
+    }
+
     fn post(&mut self, note: &str, tone: &str) {
         self.note = note.to_string();
         self.tone = if note.is_empty() { String::new() } else { tone.to_string() };
@@ -1147,33 +1156,34 @@ fn updating<P: Send + 'static>(menu: &Arc<Mutex<Providers<P>>>) {
             return;
         }
         m.updating = true;
-        m.post(&update::asking_line(), "wait");
+        m.said_on_update(&update::asking_line(), "wait");
     }
     let menu = menu.clone();
     let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
-        let done = update::update_now(&update::program(), &mut |line| hold(&menu).post(line, "wait"));
+        let done = update::update_now(&update::program(), &mut |line| hold(&menu).said_on_update(line, "wait"));
         let mut m = hold(&menu);
         m.updating = false;
         match done {
             Ok(Updated::Newest) => {
                 m.newer.clear();
-                m.post(&update::newest_line(), "ok");
+                m.said_on_update(&update::newest_line(), "ok");
             }
             Ok(Updated::Placed(version, next)) if update::IN_PLACE => {
                 m.newer.clear();
-                m.post(&tr("Updated to {version}; restarting", &[("version", &version)]), "ok");
+                m.said_on_update(&tr("Updated to {version}; restarting", &[("version", &version)]), "ok");
                 update::start_again(next);
             }
             Ok(Updated::Placed(version, _)) => {
                 m.newer.clear();
-                m.post(&tr("Kalino {version} is installed: quit Kalino, then run kalino in a new terminal",
-                           &[("version", &version)]), "ok");
+                m.said_on_update(&tr("Kalino {version} is installed: quit Kalino, then run kalino in a new terminal",
+                                     &[("version", &version)]), "ok");
             }
-            Ok(Updated::Yours(version, command)) => {
+            Ok(Updated::Yours(version, _)) => {          // in a terminal, kalino update finds the tool, or names it
                 m.newer = version;
-                m.post(&tr("To update it, quit Kalino and run: {command}", &[("command", command)]), "wait");
+                m.said_on_update(&tr("To update it, quit Kalino and run: {command}", &[("command", "kalino update")]),
+                                 "error");
             }
-            Err(why) => m.post(&update::not_updated_line(&why), "error"),
+            Err(why) => m.said_on_update(&update::not_updated_line(&why), "error"),
         }
     });
 }

@@ -224,7 +224,10 @@
   ],
   "update": {
    "version": "0.3.0",
-   "busy": false
+   "busy": false,
+   "current": "0.2.6",
+   "note": "",
+   "tone": ""
   }
  }
 }

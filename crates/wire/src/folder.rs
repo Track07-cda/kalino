@@ -57,6 +57,39 @@ pub fn user_home() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
 }
 
+/// The folder of the user's own programs: where Kalino's installer puts the kalino link, and uv and pipx their tools.
+pub fn user_bin(home: &Path) -> PathBuf {
+    home.join(".local").join("bin")
+}
+
+/// Whether the file at `p` is a program that runs: executable on Unix, there at all on Windows.
+pub fn runnable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// The program `name` as a terminal finds it: on the PATH, else in the user's or a package manager's folder of
+/// programs (user_bin, cargo's, Homebrew's), which an app opened from the Dock or a menu has none of on its PATH.
+pub fn program_in_reach(name: &str) -> Option<PathBuf> {
+    in_reach_of(name, &user_home())
+}
+
+/// program_in_reach for the user whose home is `home`.
+fn in_reach_of(name: &str, home: &Path) -> Option<PathBuf> {
+    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let usual = [user_bin(home), home.join(".cargo").join("bin"), PathBuf::from("/opt/homebrew/bin"),
+                 PathBuf::from("/usr/local/bin")];
+    path.into_iter().chain(usual).map(|d| d.join(&exe)).find(|p| runnable(p))
+}
+
 /// Kalino's folder, for this process.
 pub fn kalino() -> PathBuf {
     kalino_for(&|name| std::env::var_os(name), &user_home())
