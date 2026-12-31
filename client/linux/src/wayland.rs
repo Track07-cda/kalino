@@ -105,7 +105,7 @@ pub struct Wayland {
     sent: Mutex<Instant>,
     pointed: Mutex<Instant>,                    // when Kalino last moved the pointer
     placed: Mutex<Option<(f64, f64)>>,
-    action: Mutex<()>,
+    action: Mutex<Option<Node>>,                // field clicked by ref for the immediately following type
     starting: Mutex<()>,                        // held while the session is opened again
 }
 
@@ -119,7 +119,7 @@ impl Wayland {
             monitor: Mutex::new(None),
             redraws: Arc::new(Redraws::new()), app: OnceLock::new(), generation: AtomicU64::new(0),
             observed: AtomicU64::new(0), held: Mutex::default(), sent: Mutex::new(Instant::now()),
-            pointed: Mutex::new(Instant::now()), placed: Mutex::new(None), action: Mutex::new(()),
+            pointed: Mutex::new(Instant::now()), placed: Mutex::new(None), action: Mutex::new(None),
             starting: Mutex::new(()),
         };
         w.start(true)?;
@@ -298,7 +298,7 @@ impl Wayland {
     }
 
     /// Leave keysyms and navigation to the portal. Only a field known to lack direct insertion needs a paste.
-    fn type_text(&self, s: &Session, a: &Action, text: &str) -> Result<(), Error> {
+    fn type_text(&self, s: &Session, a: &Action, text: &str, mut target: Option<Node>) -> Result<(), Error> {
         let check = || {
             self.check()?;
             if s.closed() || !s.drives() {
@@ -306,9 +306,6 @@ impl Wayland {
             }
             Ok(())
         };
-        let mut target = if !a.target.is_empty() && !text.is_ascii() {
-            Some(self.access.text_target(&a.target)?)
-        } else { None };
         let mut parts = keys::typing(text).into_iter().peekable();
         while let Some(part) = parts.next() {
             match part {
@@ -375,18 +372,25 @@ impl Wayland {
 
     /// One action (perform's): by a control's ref, or of the pointer and keyboard.
     fn act(&self, a: &Action) -> Result<(), Error> {
+        // The planner sends type(control, text) as click(ref) then type(text), with no ref on the second action.
+        let mut clicked = self.action.lock().unwrap();
+        let previous = clicked.take();
         if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
-            return self.by_ref(a);
+            let field = self.by_ref(a)?;
+            if a.kind == "type" {
+                return self.direct(a, field);
+            }
+            *clicked = field;
+            return Ok(());
         }
-        self.direct(a)
+        self.direct(a, previous)
     }
 
-    fn direct(&self, a: &Action) -> Result<(), Error> {
-        let _one = self.action.lock().unwrap();
+    fn direct(&self, a: &Action, target: Option<Node>) -> Result<(), Error> {
         self.check()?;
         let live = self.live()?;
         let Some(l) = live.as_ref() else { return unable("no screen") };
-        let done = self.hands(a, &l.session, size_of(l));
+        let done = self.hands(a, &l.session, size_of(l), target);
         drop(live);
         if done.is_err() {
             self.release_all();
@@ -395,14 +399,14 @@ impl Wayland {
     }
 
     /// One action of the pointer and keyboard (act's), on a screen `size` wide and high.
-    fn hands(&self, a: &Action, s: &Session, size: (f64, f64)) -> Result<(), Error> {
+    fn hands(&self, a: &Action, s: &Session, size: (f64, f64), target: Option<Node>) -> Result<(), Error> {
         let text = |k| a.string(k).unwrap_or_default();
         let kind = a.kind.as_str();
         if (a.args.contains_key("x") || a.args.contains_key("y")) && a.point().is_none() {
             return bad("expected both x and y");
         }
         match kind {
-            "type" => return self.type_text(s, a, &text("text")),
+            "type" => return self.type_text(s, a, &text("text"), target),
             "key_down" | "key_up" => return self.pressed(s, Held::Key(symbol(&text("key"))?), kind == "key_down"),
             "activate_app" => return apps::open(&text("app"), self),
             "click" | "move" | "drag" | "mouse_down" | "mouse_up" | "keys" | "scroll" => (),
@@ -484,22 +488,25 @@ impl Wayland {
 
     /// An action on a control of the list, found again by its ref (Access::act_in): what AT-SPI does to it, or a click
     /// where its window's place is known; typing then goes where the keyboard is.
-    fn by_ref(&self, a: &Action) -> Result<(), Error> {
+    fn by_ref(&self, a: &Action) -> Result<Option<Node>, Error> {
+        self.check()?;
         let (sw, sh) = self.live()?.as_ref().map_or((0.0, 0.0), size_of);
         let tops = self.placed_tops();
         let clear = |x: f64, y: f64, title: &str| clear(&tops, x, y, title);
-        if let Acted::At(x, y) = self.access.act_in(a, (sw, sh), &clear)? {
+        let (acted, field) = self.access.act_in(a, (sw, sh), &clear)?;
+        if let Acted::At(x, y) = acted {
             let mut click = Action::new("click", "", if a.kind == "click" { a.args.clone() } else { Json::new() });
             click.args.insert("x".into(), json!(x.round()));
             click.args.insert("y".into(), json!(y.round()));
             click.window = a.window.clone();
-            self.perform(&click)?;
+            self.direct(&click, None)?;
         }
-        if a.kind == "type" {
-            // GrabFocus can return before the new field has the keyboard. Keep its ref for the insertion check.
-            return self.direct(a);
+        // Both GrabFocus and a portal click can return while the old field still has the keyboard.
+        if let Some(target) = &field {
+            self.access.confirm_focus(target)?;
+            self.check()?;
         }
-        Ok(())
+        Ok(field)
     }
 
     /// Watch for the user's hand and the session's end, and for the signals that end the agent: the takeovers as the
@@ -706,6 +713,7 @@ impl Desktop for Wayland {
         self.generation.load(SeqCst)
     }
     fn observed(&self, generation: u64) {
+        *self.action.lock().unwrap() = None;
         self.observed.store(generation, SeqCst)
     }
     fn check_input(&self, generation: u64) -> Result<(), Error> {

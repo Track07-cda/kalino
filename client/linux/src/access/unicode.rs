@@ -214,8 +214,17 @@ impl Dbus<'_> {
 }
 
 impl Access {
-    pub(crate) fn text_target(&self, target: &str) -> Result<Node> {
-        self.refs.node(target).ok_or_else(changed)
+    // A click only needs to establish focus. It may legitimately leave a selection in the field.
+    pub(crate) fn confirm_focus(&self, target: &Node) -> Result<()> {
+        let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
+        let bus = Dbus(&conn, WINDOW);
+        let until = Instant::now() + TIMEOUT * 3;
+        wait_for_focus(target, until, || {
+            let (_, window) = bus.active_window(until)?;
+            let (node, _) = bus.focused(&window, until, false)?;
+            (node.0 == window.0 && bus.states(&node).ok()? & (REQUIRED | STALE | DEFUNCT) == REQUIRED
+                && bus.states(&window).ok()? & (ACTIVE_WINDOW | STALE | DEFUNCT) == ACTIVE_WINDOW).then_some(node)
+        })
     }
 
     pub(crate) fn navigate_before_unicode(
@@ -233,6 +242,17 @@ impl Access {
         let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
         insert(&Dbus(&conn, WINDOW), window, target, text, check, paste)
     }
+}
+
+fn wait_for_focus(target: &Node, until: Instant, mut focused: impl FnMut() -> Option<Node>) -> Result<()> {
+    while Instant::now() < until {
+        if focused().as_ref() == Some(target) {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(10));
+    }
+    // A stale ref would cause a second click by coordinates. The first click may already have taken effect.
+    Err(changed())
 }
 
 fn checked_field(bus: &impl Editor, window: &str, target: Option<&Node>) -> Result<Field> {
@@ -389,6 +409,21 @@ mod tests {
         assert!(!writable(ready, "password text"));
         assert!(protected(&HashMap::from([("input-purpose".into(), "PIN".into())])));
         assert!(protected(&HashMap::from([("text-input-type".into(), "password".into())])));
+    }
+
+    #[test]
+    fn a_ref_click_waits_for_its_field_and_pins_the_following_untargeted_type() {
+        let mut old = field();
+        old.node.1 = "/old".try_into().unwrap();
+        let target = field().node;
+        let mut focus = [Some(old.node.clone()), None, Some(target.clone())].into_iter();
+        wait_for_focus(&target, Instant::now() + TIMEOUT * 3, || focus.next().unwrap()).unwrap();
+        assert_eq!(focus.len(), 0);
+        // The window is unchanged, but focus moved again between the two actions.
+        let bus = Mock::new([Some(old)]);
+        assert!(insert(&bus, "", Some(&target), "汉", || Ok(()), |_| panic!("unexpected paste")).is_err());
+        assert!(bus.writes.borrow().is_empty());
+        assert!(matches!(wait_for_focus(&target, Instant::now(), || None), Err(Error::Unable(_))));
     }
 
     #[test]
