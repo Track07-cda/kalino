@@ -1,14 +1,14 @@
 //! The desktop on Wayland (GNOME): the screen, the pointer and the keyboard through one portal session (portal),
 //! whose stream PipeWire hands over (pipewire); the controls through AT-SPI as on X11 (access), each window's place
 //! on the screen from GNOME Shell's stage (stage), and an action by a control's ref done by AT-SPI itself where it can
-//! be (access::Way::Named). Text the keyboard may lack is pasted, the user's clipboard text put back after. Kalino's
+//! be (access::Way::Named). Text the keyboard may lack goes through AT-SPI where the field supports it. Kalino's
 //! own window runs under XWayland (main), where it can be placed and kept above; no ring marks a click here.
 //!
 //! What it cannot do without a GNOME Shell extension: hear Esc (Kalino's window has its Stop), or bring another
 //! application's window to the front. The user's hand on the mouse or keyboard between Kalino's actions is seen all
 //! the same (the pointer on the stream, Mutter's idle monitor for keys and buttons).
 
-use crate::access::{self, Access, Acted, Atspi, Dbus, Node, Placing, Top};
+use crate::access::{self, Access, Acted, Atspi, Dbus, Focus, Node, Placing, Top};
 use crate::apps;
 use crate::audio;
 use crate::ime;
@@ -90,6 +90,61 @@ struct Live {
     capture: Capture,
 }
 
+#[derive(Default)]
+enum Target {
+    #[default]
+    Current,
+    Field(Node),
+    // A Tab should work without accessibility. Keep even a failed probe so a subsequent
+    // Unicode write cannot silently use whichever field still has focus.
+    AfterTab(Result<Focus, Error>),
+}
+
+impl Target {
+    fn resolve(self, access: &Access) -> Result<Option<Node>, Error> {
+        match self {
+            Self::Current => Ok(None),
+            Self::Field(node) => Ok(Some(node)),
+            Self::AfterTab(from) => access.after_tab(from?).map(Some),
+        }
+    }
+
+    fn before_tab(self, access: &Access, window: &str) -> Result<Focus, Error> {
+        access.before_tab(window, self.resolve(access)?.as_ref())
+    }
+}
+
+#[derive(Default)]
+struct Actions {
+    observed: AtomicU64,
+    next: Mutex<Target>,
+}
+
+impl Actions {
+    // A read-ahead observation can land between a click or Tab and the next type.
+    fn observed(&self, generation: u64) {
+        if self.observed.swap(generation, SeqCst) != generation {
+            *self.next.lock().unwrap() = Target::Current;
+        }
+    }
+
+    fn act(&self, a: &Action, by_ref: impl FnOnce() -> Result<Option<Node>, Error>,
+           direct: impl FnOnce(Target) -> Result<Target, Error>) -> Result<(), Error> {
+        let mut next = self.next.lock().unwrap();
+        let mut previous = std::mem::take(&mut *next);
+        if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
+            // The planner sends type(control, text) as click(ref) followed by type(text).
+            previous = by_ref()?.map_or(Target::Current, Target::Field);
+            if a.kind != "type" {
+                *next = previous;
+                return Ok(());
+            }
+        }
+        *next = direct(previous)?;
+        Ok(())
+    }
+}
+
 pub struct Wayland {
     bus: Connection,
     live: Mutex<Option<Live>>,
@@ -100,12 +155,11 @@ pub struct Wayland {
     redraws: Arc<Redraws>,
     pub app: OnceLock<Arc<App>>,
     generation: AtomicU64,
-    observed: AtomicU64,
+    actions: Actions,
     held: Mutex<Vec<Held>>,
     sent: Mutex<Instant>,
     pointed: Mutex<Instant>,                    // when Kalino last moved the pointer
     placed: Mutex<Option<(f64, f64)>>,
-    action: Mutex<()>,
     starting: Mutex<()>,                        // held while the session is opened again
 }
 
@@ -118,8 +172,8 @@ impl Wayland {
             bus, live: Mutex::new(None), access: Access::windowed(), stage: Mutex::new(None), tops: Mutex::new(None),
             monitor: Mutex::new(None),
             redraws: Arc::new(Redraws::new()), app: OnceLock::new(), generation: AtomicU64::new(0),
-            observed: AtomicU64::new(0), held: Mutex::default(), sent: Mutex::new(Instant::now()),
-            pointed: Mutex::new(Instant::now()), placed: Mutex::new(None), action: Mutex::new(()),
+            actions: Actions::default(), held: Mutex::default(), sent: Mutex::new(Instant::now()),
+            pointed: Mutex::new(Instant::now()), placed: Mutex::new(None),
             starting: Mutex::new(()),
         };
         w.start(true)?;
@@ -171,7 +225,7 @@ impl Wayland {
     }
 
     fn check(&self) -> Result<(), Error> {
-        if self.generation.load(SeqCst) != self.observed.load(SeqCst) {
+        if self.generation.load(SeqCst) != self.actions.observed.load(SeqCst) {
             return unable("user took over; observe again");
         }
         Ok(())
@@ -240,7 +294,9 @@ impl Wayland {
                 let apps = bus.children(&access::registry()).ok()?;
                 *group = stage::group(bus, &apps);
             }
-            let found = stage::boxes(bus, group.as_ref()?);
+            // An absent stage does not invalidate the accessibility connection or its focus registration.
+            let Some(node) = group.as_ref() else { return Some(Vec::new()) };
+            let found = stage::boxes(bus, node);
             if found.is_empty() {
                 *group = None;
             }
@@ -295,27 +351,68 @@ impl Wayland {
         }
     }
 
-    /// Text typed where the keyboard is: keys as keys, plain ASCII by its keysyms, the rest pasted.
-    fn type_text(&self, s: &Session, text: &str) -> Result<(), Error> {
-        for part in keys::typing(text) {
+    /// Input of Kalino's own just now that the portal did not carry: the idle monitor's answer to it is not the user's.
+    fn own_input(&self) {
+        let now = Instant::now();
+        *self.sent.lock().unwrap() = now;
+        *self.pointed.lock().unwrap() = now;
+    }
+
+    /// Leave keysyms and navigation to the portal. Only a field known to lack direct insertion needs a paste.
+    fn type_text(&self, s: &Session, a: &Action, text: &str, mut next: Target) -> Result<Target, Error> {
+        let check = || {
+            self.check()?;
+            if s.closed() || !s.drives() {
+                return unable("remote control is no longer available");
+            }
+            Ok(())
+        };
+        for (part, before_unicode) in typing_steps(text) {
+            if matches!(part, Typed::Key("tab")) && !before_unicode {
+                next = Target::AfterTab(next.before_tab(&self.access, &a.window));
+                self.tap(s, key::Tab)?;
+                continue;
+            }
+            let mut target = if before_unicode || matches!(&part, Typed::Text(t) if !keyed(t)) {
+                next.resolve(&self.access)?
+            } else { None };
             match part {
+                Typed::Key("tab") if before_unicode => {
+                    let from = self.access.before_tab(&a.window, target.as_ref())?;
+                    self.tap(s, key::Tab)?;
+                    target = Some(self.access.after_tab(from)?);
+                }
+                Typed::Key("return") if before_unicode => {
+                    target = Some(self.access.return_before_unicode(&a.window, target.as_ref(), || self.tap(s, key::Return))?);
+                }
                 Typed::Key(k) => self.tap(s, symbol(k)?)?,
                 Typed::Text(t) if keyed(&t) => {
                     let _off = ime::off();
-                    for ch in t.chars() {
-                        self.tap(s, Keysym::from_char(ch).raw())?;
+                    let send = || t.chars().try_for_each(|ch| self.tap(s, Keysym::from_char(ch).raw()));
+                    if before_unicode {
+                        target = Some(self.access.ascii_before_unicode(&a.window, target.as_ref(), t.len(), send)?);
+                    } else {
+                        send()?;
                     }
                 }
-                Typed::Text(t) => self.paste(s, &t)?,
+                Typed::Text(t) => {
+                    self.own_input();                   // an AT-SPI write is Kalino's input, not the user's hand
+                    let done = self.access.insert_unicode(&a.window, target.as_ref(), &t, before_unicode, check,
+                        |verify| self.paste(s, &t, verify));
+                    self.own_input();
+                    done?;
+                }
             }
+            next = target.map_or(Target::Current, Target::Field);
         }
-        Ok(())
+        Ok(if matches!(next, Target::AfterTab(_)) { next } else { Target::Current })
     }
 
     /// Text put in by the clipboard and Ctrl+V (Ctrl+Shift+V in a terminal), the text the user had on it offered again
     /// after; fails where the application did not take it.
-    fn paste(&self, s: &Session, text: &str) -> Result<(), Error> {
+    fn paste(&self, s: &Session, text: &str, verify: &dyn Fn() -> Result<(), Error>) -> Result<(), Error> {
         let theirs = s.clipboard_text();
+        verify()?;
         s.offer(text).map_err(Error::Unable)?;
         // the application that owned the clipboard hears it lost it a moment later: a paste before then puts in its
         // own old text (trials of 12-29)
@@ -329,6 +426,7 @@ impl Wayland {
         }
         combo.push(key::v);
         let pressed = (|| {
+            verify()?; // focus may have changed while the clipboard owner was notified
             for &k in &combo {
                 self.pressed(s, Held::Key(k), true)?;
             }
@@ -348,16 +446,11 @@ impl Wayland {
         Ok(())
     }
 
-    /// One action (perform's): by a control's ref, or of the pointer and keyboard.
-    fn act(&self, a: &Action) -> Result<(), Error> {
-        if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
-            return self.by_ref(a);
-        }
-        let _one = self.action.lock().unwrap();
+    fn direct(&self, a: &Action, target: Target) -> Result<Target, Error> {
         self.check()?;
         let live = self.live()?;
         let Some(l) = live.as_ref() else { return unable("no screen") };
-        let done = self.hands(a, &l.session, size_of(l));
+        let done = self.hands(a, &l.session, size_of(l), target);
         drop(live);
         if done.is_err() {
             self.release_all();
@@ -366,16 +459,19 @@ impl Wayland {
     }
 
     /// One action of the pointer and keyboard (act's), on a screen `size` wide and high.
-    fn hands(&self, a: &Action, s: &Session, size: (f64, f64)) -> Result<(), Error> {
+    fn hands(&self, a: &Action, s: &Session, size: (f64, f64), target: Target) -> Result<Target, Error> {
         let text = |k| a.string(k).unwrap_or_default();
         let kind = a.kind.as_str();
         if (a.args.contains_key("x") || a.args.contains_key("y")) && a.point().is_none() {
             return bad("expected both x and y");
         }
         match kind {
-            "type" => return self.type_text(s, &text("text")),
-            "key_down" | "key_up" => return self.pressed(s, Held::Key(symbol(&text("key"))?), kind == "key_down"),
-            "activate_app" => return apps::open(&text("app"), self),
+            "type" => return self.type_text(s, a, &text("text"), target),
+            "key_down" | "key_up" => {
+                self.pressed(s, Held::Key(symbol(&text("key"))?), kind == "key_down")?;
+                return Ok(Target::Current);
+            }
+            "activate_app" => return apps::open(&text("app"), self).map(|()| Target::Current),
             "click" | "move" | "drag" | "mouse_down" | "mouse_up" | "keys" | "scroll" => (),
             _ => return unable(format!("unsupported Wayland action: {kind}")),
         }
@@ -398,6 +494,9 @@ impl Wayland {
             "middle" => MIDDLE,
             _ => return bad("unknown button"),
         };
+        let next = if kind == "keys" && tab_combo(&mods, &syms) {
+            Target::AfterTab(target.before_tab(&self.access, &a.window))
+        } else { Target::Current };
         for &m in &held {
             self.pressed(s, Held::Key(m), true)?;
         }
@@ -450,28 +549,30 @@ impl Wayland {
         for &m in held.iter().rev() {
             self.pressed(s, Held::Key(m), false)?;
         }
-        Ok(())
+        Ok(next)
     }
 
     /// An action on a control of the list, found again by its ref (Access::act_in): what AT-SPI does to it, or a click
     /// where its window's place is known; typing then goes where the keyboard is.
-    fn by_ref(&self, a: &Action) -> Result<(), Error> {
+    fn by_ref(&self, a: &Action) -> Result<Option<Node>, Error> {
+        self.check()?;
         let (sw, sh) = self.live()?.as_ref().map_or((0.0, 0.0), size_of);
         let tops = self.placed_tops();
         let clear = |x: f64, y: f64, title: &str| clear(&tops, x, y, title);
-        if let Acted::At(x, y) = self.access.act_in(a, (sw, sh), &clear)? {
+        let (acted, field) = self.access.act_in(a, (sw, sh), &clear)?;
+        if let Acted::At(x, y) = acted {
             let mut click = Action::new("click", "", if a.kind == "click" { a.args.clone() } else { Json::new() });
             click.args.insert("x".into(), json!(x.round()));
             click.args.insert("y".into(), json!(y.round()));
             click.window = a.window.clone();
-            self.perform(&click)?;
+            self.direct(&click, Target::Current)?;
         }
-        if a.kind == "type" {
-            let mut typing = a.clone();
-            typing.target.clear();
-            return self.perform(&typing);
+        // Both GrabFocus and a portal click can return while the old field still has the keyboard.
+        if let Some(target) = &field {
+            self.access.confirm_focus(target)?;
+            self.check()?;
         }
-        Ok(())
+        Ok(field)
     }
 
     /// Watch for the user's hand and the session's end, and for the signals that end the agent: the takeovers as the
@@ -549,8 +650,18 @@ fn size_of(l: &Live) -> (f64, f64) {
     }
 }
 
-/// Whether text goes by keysyms: printable ASCII alone, which every Latin keyboard map has; Mutter drops a keysym the
-/// active map lacks without a word (trials of 12-28), so the rest is pasted.
+fn tab_combo(mods: &[keys::Modifier], syms: &[u32]) -> bool {
+    syms == [key::Tab] && matches!(mods, [] | [keys::Modifier::Shift])
+}
+
+// Wait for every navigation leading up to an insertion. A trailing Tab can precede a separate type.
+pub(crate) fn typing_steps(text: &str) -> impl Iterator<Item = (Typed, bool)> {
+    let parts = keys::typing(text);
+    let last = parts.iter().rposition(|p| matches!(p, Typed::Text(t) if !keyed(t))).unwrap_or(0);
+    parts.into_iter().enumerate().map(move |(i, part)| (part, i < last))
+}
+
+/// Whether text goes by keysyms: printable ASCII alone, which every Latin keyboard map has.
 pub fn keyed(text: &str) -> bool {
     text.chars().all(|c| (' '..='~').contains(&c))
 }
@@ -678,7 +789,7 @@ impl Desktop for Wayland {
         self.generation.load(SeqCst)
     }
     fn observed(&self, generation: u64) {
-        self.observed.store(generation, SeqCst)
+        self.actions.observed(generation);
     }
     fn check_input(&self, generation: u64) -> Result<(), Error> {
         if self.generation() != generation {
@@ -709,7 +820,7 @@ impl Desktop for Wayland {
     }
     fn perform(&self, a: &Action) -> Result<(), Error> {
         self.forget_tops();
-        let done = self.act(a);
+        let done = self.actions.act(a, || self.by_ref(a), |target| self.direct(a, target));
         self.forget_tops();
         done
     }
@@ -774,5 +885,56 @@ impl Desktop for Wayland {
     }
     fn playing(&self, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
         audio::playing(take)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_survives_observation_for_one_type_but_not_a_takeover() {
+        let actions = Actions::default();
+        let node: Node = (":1.3".into(), "/field".try_into().unwrap());
+        let click = Action::new("click", "e2", Json::new());
+        let typing = Action::new("type", "", obj(json!({"text": "中文"})));
+        let focus = || actions.act(&click, || Ok(Some(node.clone())), |_| panic!("unexpected direct click")).unwrap();
+        let type_once = || actions.act(&typing, || panic!("no ref"), |target| {
+            assert!(matches!(target, Target::Current));
+            Ok(Target::Current)
+        }).unwrap();
+        focus();
+        actions.observed(0);
+        actions.act(&typing, || panic!("no ref"), |target| {
+            assert!(matches!(target, Target::Field(n) if n == node));
+            Ok(Target::Current)
+        }).unwrap();
+        type_once();
+        focus();
+        actions.observed(1);
+        type_once();
+    }
+
+    #[test]
+    fn missing_tab_origin_cannot_default_to_the_old_field_after_observation() {
+        let actions = Actions::default();
+        let tab = Action::new("keys", "", obj(json!({"combo": "tab"})));
+        actions.act(&tab, || unreachable!(), |_| Ok(Target::AfterTab(unable("no unique focus")))).unwrap();
+        actions.observed(0);
+        let typing = Action::new("type", "", obj(json!({"text": "中文"})));
+        let result = actions.act(&typing, || unreachable!(), |target| {
+            target.resolve(&Access::windowed())?;
+            panic!("must stop before typing")
+        });
+        assert!(matches!(result, Err(Error::Unable(_))));
+    }
+
+    #[test]
+    fn only_tab_and_shift_tab_expect_a_focus_change() {
+        for combo in ["Tab", " Shift + TAB ", "ctrl+tab", "alt+tab", "super+tab", "ctrl+shift+tab", "a+tab"] {
+            let (mods, names) = keys::combo(combo);
+            let syms = names.iter().map(|n| symbol(n).unwrap()).collect::<Vec<_>>();
+            assert_eq!(tab_combo(&mods, &syms), matches!(combo, "Tab" | " Shift + TAB "), "{combo}");
+        }
     }
 }

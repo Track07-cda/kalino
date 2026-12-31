@@ -2,6 +2,9 @@
 //! point (GET /element), the clickable targets near one (GET /near), and the list of the front window's controls (GET
 //! /elements) read with the walk of kalino_agent_core::controls, by whose refs an action finds its control again. Every
 //! question goes to AT-SPI through Atspi: the bus's answers (Dbus), or a test's.
+mod unicode;
+pub(crate) use unicode::Focus;
+
 use kalino_agent_core::action::Action;
 use kalino_agent_core::controls::{self, role, Area, Control, Details, Refs, Tree, LONGEST};
 use kalino_agent_core::wire::{stale, unable, Error};
@@ -40,6 +43,7 @@ pub mod state {
     pub const ACTIVE: u64 = 1 << 1;
     pub const CHECKED: u64 = 1 << 4;
     pub const EDITABLE: u64 = 1 << 7;
+    pub const FOCUSED: u64 = 1 << 12;
     pub const SELECTED: u64 = 1 << 23;
     pub const SENSITIVE: u64 = 1 << 24;
     pub const SHOWING: u64 = 1 << 25;
@@ -804,7 +808,7 @@ fn landing<A: Atspi>(bus: &A, n: &Node, screen: (f64, f64), clear: Clear) -> Opt
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Way {
     Points,
-    Named { placed: bool },
+    Named { placed: bool, field: bool },
 }
 
 /// The names of the actions that do what a plain click does, the first a control has run (GTK's click, Firefox's and
@@ -821,12 +825,6 @@ fn named<A: Atspi>(bus: &A, n: &Node, names: &[&str]) -> bool {
     let Ok(all) = bus.actions(n) else { return false };
     names.iter().find_map(|want| all.iter().position(|a| a == want))
         .is_some_and(|i| bus.act(n, i as i32).unwrap_or(false))
-}
-
-/// Whether a control is a field one types in: its state says so, or its role is a field's.
-fn field<A: Atspi>(bus: &A, n: &Node) -> bool {
-    bus.states(n).is_ok_and(|s| s & EDITABLE != 0)
-        || bus.role(n).is_ok_and(|r| matches!(r.as_str(), "entry" | "text" | "password text"))
 }
 
 /// What an action that names a ref of the list (its target) comes to, the control found again by its ref (stale where
@@ -846,10 +844,10 @@ fn act<A: Atspi>(
         Way::Named { .. } => named(bus, n, &CLICKS),
     };
     let point = || match way {
-        Way::Named { placed: false } => None,
+        Way::Named { placed: false, .. } => None,
         _ => landing(bus, n, screen, clear),
     };
-    let unplaced = matches!(way, Way::Named { placed: false });
+    let unplaced = matches!(way, Way::Named { placed: false, .. });
     let land = |why: &str| match point() {
         Some((x, y)) => Ok(Acted::At(x, y)),
         None if unplaced => unable(format!("{} cannot be reached: {why}, and where its window is is not known", a.target)),
@@ -859,9 +857,8 @@ fn act<A: Atspi>(
         "click" => {
             let left = a.string("button").map_or(true, |b| b.is_empty() || b == "left");
             let once = a.int("count").unwrap_or(1) == 1;
-            if let Way::Named { .. } = way {
+            if let Way::Named { field: typed_in, .. } = way {
                 // a field takes the focus, never its action (a field's "activate" is its Enter)
-                let typed_in = field(bus, n);
                 if left && once && if typed_in { bus.focus(n).unwrap_or(false) } else { first() } {
                     return Ok(Acted::Done);
                 }
@@ -941,7 +938,16 @@ impl Access {
     pub fn with_bus<T>(&self, f: impl FnOnce(&Dbus) -> Option<T>) -> Option<T> {
         let mut conn = self.conn.lock().unwrap();
         if conn.is_none() {
-            *conn = bus().ok()
+            let c = bus().ok()?;
+            // Some bridges only maintain ACTIVE after a client registers interest in window activation.
+            // Ask on the Wayland connection. No event payloads or keystrokes are needed.
+            if self.coords == WINDOW {
+                for event in ["window:activate", "window:deactivate"] {
+                    let _ = c.call_method(Some(REGISTRY), "/org/a11y/atspi/registry", Some(REGISTRY),
+                                          "RegisterEvent", &(event, Vec::<&str>::new(), ""));
+                }
+            }
+            *conn = Some(c);
         }
         let made = f(&Dbus(conn.as_ref()?, self.coords));
         if made.is_none() {
@@ -969,16 +975,28 @@ impl Access {
     }
 
     /// What an action by a ref comes to on Wayland (act, Way::Named): a point of the screen only where the control's
-    /// window is the one last listed with its place known.
-    pub fn act_in(&self, a: &Action, screen: (f64, f64), clear: Clear) -> std::result::Result<Acted, Error> {
+    /// window is the one last listed with its place known. Keep the intended field across either way of focusing it.
+    pub fn act_in(&self, a: &Action, screen: (f64, f64), clear: Clear) -> std::result::Result<(Acted, Option<Node>), Error> {
         let Some(n) = self.refs.node(&a.target) else {
             return stale(&a.target);
         };
         let placed = self.placed.lock().unwrap().clone();
         let acted = self.with_bus(|bus| {
+            let click = a.kind == "click" && a.int("count").unwrap_or(1) == 1
+                && a.string("button").is_none_or(|b| b.is_empty() || b == "left");
+            let typing = a.kind == "type" && a.string("text").is_some_and(|t| !t.is_ascii());
+            let state = if click || typing { bus.states(&n).unwrap_or_default() } else { 0 };
+            let field = click && (state & EDITABLE != 0
+                || matches!(bus.role(&n).ok()?.as_str(), "entry" | "text" | "password text" | "terminal"));
+            let target = (typing || field).then(|| n.clone());
+            // Grabbing focus again can select the whole entry or move its caret.
+            if target.is_some() && state & FOCUSED != 0 {
+                return Some(Ok((Acted::Done, target)));
+            }
             let by = placed.as_ref().filter(|(w, _)| top(bus, &n).as_ref() == Some(w)).map(|(_, b)| *b);
             let shifted = Shifted { bus, by: by.unwrap_or_default() };
-            Some(act(&shifted, &n, a, screen, clear, Way::Named { placed: by.is_some() }))
+            let way = Way::Named { placed: by.is_some(), field };
+            Some(act(&shifted, &n, a, screen, clear, way).map(|done| (done, target)))
         });
         acted.unwrap_or_else(|| unable("no accessibility bus to reach the control by"))
     }
