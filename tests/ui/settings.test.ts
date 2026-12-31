@@ -22,10 +22,9 @@ afterEach(() => {
 
 describe("the settings", () => {
   it("say on top which model is in use, the account and the last word, each in its tone", () => {
-    expect(card(status)).toEqual([
-      { text: `Model: ${status.name}`, tone: "ok" },
-      { text: status.note, tone: "ok" },
-    ]);
+    expect(card(status)).toEqual([{ text: `Model: ${status.name}`, tone: "ok" }]);      // "Switched to" it: no more
+    const checked = { ...status, note: "DeepSeek accepted the key" };
+    expect(card(checked)).toEqual([{ text: `Model: ${status.name}`, tone: "ok" }, { text: checked.note, tone: "ok" }]);
     expect(card(null)).toEqual([{ text: "Model: not connected", tone: "wait" }]);
     const signedIn = { ...status, note: "", account: { signed_in: true, email: "you@example.com", waiting: false } };
     expect(card(signedIn)[1]).toEqual({ text: "Signed in to ChatGPT as you@example.com", tone: "ok" });

@@ -47,7 +47,7 @@ use crate::values::{self, count, or};
 pub const APIS: [(&str, &str, &str); 3] = [
     ("deepseek", "https://api.deepseek.com", "deepseek-flash"),
     ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-3.8-flash"),
-    ("openai", "https://api.openai.com/v1", ""),
+    ("openai", "https://api.openai.com/v1", "gpt-6-luna"),
 ];
 
 /// The APIs that switch thinking on and off with a field of their own, as DeepSeek's documents it (api-docs.deepseek.com,

@@ -1,10 +1,11 @@
 <!-- One provider in the settings: a check on the one in use, nothing on the others; its name, and under it what it still
      needs where the core says so. A click on a provider that is ready uses it at once; on one that still needs something,
      or on the one in use, it opens its fields, as its arrow does for any.
-     Opened, its fields. A secret shows only whether it is set; what is typed in it goes to the core once and
-     is gone from the box; what is typed in another stays there. Its first button signs in where the provider needs that, else uses it with what was typed
-     (once nothing it needs is missing); Save keeps what was typed without changing the model in use. One reached by
-     signing in has Sign out once it is signed in. -->
+     Opened, its fields, the first one it still needs taking the typing. A secret shows only whether it is set; what is
+     typed in it goes to the core once and is gone from the box; what is typed in another stays there. Its first button
+     signs in where the provider needs that, else uses it with what was typed (once nothing it needs is missing); Save
+     keeps what was typed without changing the model in use. One reached by signing in has Sign out once it is signed
+     in. -->
 <script lang="ts">
   import type * as P from "./gen/protocol";
   import { send, tr } from "./host";
@@ -21,6 +22,13 @@
   } = $props();
 
   let typed: Typed = $state({});
+  let form: HTMLFormElement | undefined = $state();
+
+  $effect(() => {                            // opened: the first field still needed takes the typing
+    if (open && form) {
+      (form.querySelector(".missing input") as HTMLInputElement | null)?.focus();
+    }
+  });
   const login = $derived(needsLogin(provider));
   const signedIn = $derived(!!provider.login && !login);    // one reached by signing in, signed in now
   const using = $derived(useIt(provider, typed));
@@ -75,7 +83,7 @@
     </button>
   </div>
   {#if open}
-    <form onsubmit={submit}>
+    <form bind:this={form} onsubmit={submit}>
       {#each provider.fields as f (f.name)}
         {#if f.choices?.length}
           <div class={["field", "row", { missing: f.missing }]}>

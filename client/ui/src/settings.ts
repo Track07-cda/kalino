@@ -18,7 +18,8 @@ export interface Said {
   tone: P.Tone | "";
 }
 
-/** The lines at the top: the model in use (none yet, or that no core has said), the ChatGPT account, the last word. */
+/** The lines at the top: the model in use (none yet, or that no core has said), the ChatGPT account, the last word
+ *  (none where it only names that model again: "Switched to …"). */
 export function card(status: P.Status | null): Said[] {
   const name = status?.name ?? "";
   const model = !status ? tr("Model: not connected")
@@ -29,11 +30,14 @@ export function card(status: P.Status | null): Said[] {
   } else if (status?.account.waiting) {
     out.push({ text: tr("Waiting for sign-in…"), tone: "wait" });
   }
-  if (status?.note) {
+  if (status?.note && !(status.use && name && status.tone === "ok" && status.note.includes(name))) {
     out.push({ text: status.note, tone: status.tone });
   }
   return out;
 }
+
+/** A provider's models listed one to a row up to this many; more are picked from a pop-up (an API that serves dozens). */
+export const LISTED = 6;
 
 /** The models to pick from, under a heading for each provider: the providers in the order the settings list them, so
  *  that picking one moves nothing; each one's models as the core lists them. */

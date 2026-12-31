@@ -370,11 +370,13 @@ pub fn set_in(file: &Path, name: &str, given: Option<&Value>, os: &str) -> Resul
 
 /// Whether a setting counts with the provider in use (`using`, "" for none): fast mode only with a ChatGPT plan; the
 /// steps per reply with none yet, and with a planner that takes them (`one_call`: providers' acts_in_one_call), so not
-/// with Claude nor a Qwen on one's own server. Until 12-28 a Qwen server's settings showed the steps, which did nothing.
-pub fn counts(item: &Item, using: &str, one_call: bool) -> bool {
+/// with Claude nor a Qwen on one's own server; the speech APIs' cap only while one of them hears the user (`billed`:
+/// providers' billed_hearing).
+pub fn counts(item: &Item, using: &str, one_call: bool, billed: bool) -> bool {
     match item.name {
         "fast" => using == "chatgpt",
         "steps" => using.is_empty() || one_call,
+        "audio_cap" => billed,
         _ => true,
     }
 }
@@ -382,8 +384,9 @@ pub fn counts(item: &Item, using: &str, one_call: bool) -> bool {
 /// The config message's items: every setting the system `os` has that counts with the provider in use (`using`, its
 /// planner's actions in one call or not: `one_call`), as it is now there, in the user's language, with `refused` (a
 /// setting's name and why the value given it was not taken) in that one's note.
-pub fn items(kept: &Map<String, Value>, os: &str, using: &str, one_call: bool, refused: Option<(&str, &str)>) -> Value {
-    Value::Array(ITEMS.iter().filter(|i| on(i, os) && counts(i, using, one_call)).map(|i| {
+pub fn items(kept: &Map<String, Value>, os: &str, using: &str, one_call: bool, billed: bool,
+             refused: Option<(&str, &str)>) -> Value {
+    Value::Array(ITEMS.iter().filter(|i| on(i, os) && counts(i, using, one_call, billed)).map(|i| {
         let mut one = Map::new();
         one.insert("name".into(), json!(i.name));
         one.insert("title".into(), json!(tr(i.title, &[])));

@@ -726,7 +726,7 @@ fn model(asked: &Asked, key: &str, agent: &own::Agent, out: &Path)
         done(&tr("Model: {name}, this session only. To keep it: {command}",
                  &[("name", &name(&kind, &cfg, &store)?), ("command", &choose::for_good(&kind, &cfg)?)]), None);
     } else if !kind.is_empty() {                        // kept now, whatever comes after: not asked for again
-        keep_in_use(&kind, &cfg, &store, &|line| screen::print(line))?;
+        keep_in_use(&kind, &cfg, &store, &note)?;
     }
     let reach = agent.reach();
     let mut session = Options { computer: reach.computer, computer_token_file: reach.token_file.display().to_string(),
@@ -932,7 +932,7 @@ pub fn ready(kind: &str, cfg: &Cfg, voice: bool, hears: bool, text: &str, window
         }
     }
     let heard_by = crate::providers::hearing_of(&store)?;
-    if let Some(api) = kalino_models::speech::speech_api(&heard_by).filter(|a| voice && !a.address) {
+    if let Some(api) = crate::providers::billed_hearing(&heard_by).filter(|_| voice) {
         let ledger = crate::hearing::speech_ledger();
         note(&tr("Your voice is sent to {name} to be recognized: ${spent} spent of at most ${cap} (change the cap with \
                   kalino config audio_cap 10).",

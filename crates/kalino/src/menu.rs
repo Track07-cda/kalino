@@ -14,7 +14,7 @@
 use crate::choose::{self, plan_models};
 use crate::update::{self, Updated};
 use crate::providers::{all_settings, capped, catalog, defined, gaps, hearing_of, is_speech, keep, layered, listed, name,
-                       offered, read_secret, saved, priced_by_user, sent_to, signed_in, use_of, value, wrong, Cfg,
+                       offered, read_secret, saved, priced_by_user, signed_in, use_of, value, wrong, Cfg,
                        Provider,
                        SettingsError, GROUPS, LOCAL, PAID, PRICES, SPEECH};
 use kalino_base::exceptions::Exception;
@@ -416,11 +416,11 @@ impl<P> Providers<P> {
         } else if missing.iter().any(|m| m == "login") {
             tr("Not signed in", &[])
         } else if !missing.is_empty() {
-            let said: Vec<String> = [sent_to(kind), self.needs(kind, &missing)?].into_iter().filter(|s| !s.is_empty())
-                .collect();
+            let said: Vec<String> = [choose::beside(kind), self.needs(kind, &missing)?].into_iter()
+                .filter(|s| !s.is_empty()).collect();
             kalino_base::lang::listed(&said)
-        } else if !sent_to(kind).is_empty() {
-            sent_to(kind)
+        } else if !choose::beside(kind).is_empty() {
+            choose::beside(kind)
         } else if capped(kind, &self.store)? {
             self.spent(kind)?
         } else {
@@ -483,7 +483,7 @@ impl<P> Providers<P> {
         let b = &cat.iter().find(|(k, _)| k == kind).expect("a provider of the catalog").1;
         let titles: Vec<String> = missing.iter().filter(|m| *m != "login")
             .filter_map(|m| b.fields.iter().find(|f| f.name == m)).map(|f| tr(f.title, &[])).collect();
-        Ok(tr("missing: {fields}", &[("fields", &kalino_base::lang::listed(&titles))]))
+        Ok(tr("{fields} not set", &[("fields", &kalino_base::lang::listed(&titles))]))
     }
 
     /// The last word on what happened, in its tone ("ok", "wait", "error" or none): said in the run's lines and in the
@@ -601,7 +601,8 @@ impl<P> Providers<P> {
         let using = self.using();
         let model = self.value(&using, "model").unwrap_or_default();
         let one_call = crate::providers::acts_in_one_call(&using, &model, &self.store).unwrap_or(true);
-        let items = crate::config::items(&self.settings_now(), self.os, &using, one_call, refused);
+        let billed = crate::providers::billed_hearing(&hearing_of(&self.store).unwrap_or_default()).is_some();
+        let items = crate::config::items(&self.settings_now(), self.os, &using, one_call, billed, refused);
         if let Err(why) = desk.config(&items, kalino_base::lang::current()) {
             (self.say)(&format!("the settings missed an update: {why}"));
         }

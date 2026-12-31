@@ -76,11 +76,6 @@ fn title_of(kind: &str) -> Result<String, SettingsError> {
     Ok(tr(&provider(kind, &store())?.map(|b| b.title).unwrap_or_default(), &[]))
 }
 
-/// What keep says (where a key is kept), printed as it is, as Python's keep prints what it says.
-fn say_kept(line: &str) {
-    screen::print(line)
-}
-
 // ---------------------------------------------------------------------------------------------- the three kinds
 
 /// A key typed or pasted by the user, not shown, and asked for again while it holds what no key does; empty when none
@@ -165,7 +160,7 @@ pub fn key_for(kind: &str, optional: bool) -> Result<Option<String>, SettingsErr
         }
     };
     if !typed.is_empty() {
-        keep(kind, &Map::from_iter([("key".to_string(), json!(typed))]), false, &store(), &say_kept)?;
+        keep(kind, &Map::from_iter([("key".to_string(), json!(typed))]), false, &store(), &note)?;
     }
     Ok(Some(typed))
 }
@@ -198,7 +193,7 @@ pub fn api(kind: &str, model: &str, ask_here: bool, again: bool) -> Chosen {
                 return Ok(None);
             }
             cfg.insert("key".into(), json!(typed));
-            keep(kind, &Map::from_iter([("key".to_string(), json!(typed))]), false, &store(), &say_kept)?;
+            keep(kind, &Map::from_iter([("key".to_string(), json!(typed))]), false, &store(), &note)?;
         }
     }
     if needs_key && value(&cfg, "key").is_empty() {
@@ -664,7 +659,7 @@ pub fn add_api() -> Chosen {
     let host = split(&url).hostname().unwrap_or_else(|| name.clone());
     define(&name, json!({"name": host, "base_url": url}), &store())?;
     keep(&name, &Map::from_iter([("key".to_string(), json!(key)), ("model".to_string(), json!(model))]), false, &store(),
-         &say_kept)?;
+         &note)?;
     say(&tr("Saved as {name} in {file}. It bills you directly and no cap applies here; to set one, add its prices there",
             &[("name", &name), ("file", &store().display().to_string())]));
     Ok(Some((name.clone(), saved(&name, &store())?)))
@@ -725,7 +720,7 @@ pub fn setup() -> Chosen {
         Choice::from((tr(g, &[]), tr(about, &[])))
     }).collect();
     let at = cat.iter().find(|(k, _)| *k == now).and_then(|(_, b)| groups.iter().position(|g| *g == b.group)).unwrap_or(0);
-    let Some(g) = pick(&tr("Select login method:", &[]), &options, at) else { return Ok(None) };
+    let Some(g) = pick(&tr("Connect a model:", &[]), &options, at) else { return Ok(None) };
     if groups[g] == OTHER {
         return other();
     }
@@ -743,6 +738,12 @@ pub fn setup() -> Chosen {
     for_group(groups[g], &kinds[i])
 }
 
+/// What a list of providers says beside one: what speech recognition on this computer still has to fetch, or where a
+/// speech API sends the voice; empty for the rest.
+pub fn beside(kind: &str) -> String {
+    if kind == LOCAL { crate::hearing::still_to_fetch() } else { sent_to(kind) }
+}
+
 /// How the user is heard, picked in this terminal: on this computer (where the arrow starts, with what it still has
 /// to fetch), or a speech API with what it needs that is not kept yet (its app id, its key, not shown as typed); kept
 /// as the way in use. None when the user leaves, or gives nothing for what the API needs.
@@ -750,7 +751,7 @@ pub fn hearing() -> Result<Option<String>, SettingsError> {
     let ways = speech_providers();
     let now = hearing_of(&store())?;
     let options: Vec<Choice> = ways.iter()
-        .map(|(k, b)| Choice::from((tr(&b.title, &[]), if *k == LOCAL { crate::hearing::still_to_fetch() } else { sent_to(k) })))
+        .map(|(k, b)| Choice::from((tr(&b.title, &[]), beside(k))))
         .collect();
     let at = ways.iter().position(|(k, _)| *k == now).unwrap_or(0);
     let Some(i) = pick(&tr("Select speech recognition:", &[]), &options, at) else { return Ok(None) };
@@ -777,7 +778,7 @@ pub fn hearing() -> Result<Option<String>, SettingsError> {
         }
         values.insert(f.name.to_string(), json!(typed));
     }
-    keep(kind, &values, true, &store(), &say_kept)?;
+    keep(kind, &values, true, &store(), &note)?;
     Ok(Some(kind.to_string()))
 }
 

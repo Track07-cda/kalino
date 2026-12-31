@@ -136,7 +136,7 @@
     <div class="actions"><Button primary onclick={onclose}>{tr("Start")}</Button></div>
   {/if}
   {#if now !== "done"}
-    <button class="later" onclick={later} disabled={!status}>{tr("Later")}</button>
+    <div class="actions later"><Button onclick={later} disabled={!status}>{tr("Later")}</Button></div>
   {/if}
 </div>
 
@@ -210,7 +210,7 @@
   .title {
     font-size: 13px;
   }
-  .other, .later {
+  .other {
     align-self: flex-start;
     display: flex;
     align-items: center;
@@ -221,10 +221,6 @@
     color: var(--teal);
     font-size: 12.5px;
     cursor: pointer;
-  }
-  .later {
-    margin-top: 4px;
-    color: var(--faint);
   }
   .download {
     display: flex;

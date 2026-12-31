@@ -143,10 +143,16 @@ pub fn speech_providers() -> Vec<(&'static str, Provider)> {
 /// Where a way of hearing sends the user's voice, said where it leaves the computer for a company's service ("" for
 /// this computer's and the user's own server).
 pub fn sent_to(kind: &str) -> String {
-    match speech::speech_api(kind).filter(|a| !a.address) {
+    match billed_hearing(kind) {
         Some(a) => tr("Audio is sent to {name}", &[("name", &tr(a.title, &[]))]),
         None => String::new(),
     }
+}
+
+/// The speech API a way of hearing is, where that is a company's service, which bills the user; none for this
+/// computer's and the user's own server.
+pub fn billed_hearing(kind: &str) -> Option<&'static speech::SpeechApi> {
+    speech::speech_api(kind).filter(|a| !a.address)
 }
 
 /// Whether a provider is a way the user is heard (SPEECH), not a model's.

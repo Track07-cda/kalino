@@ -72,7 +72,7 @@ describe("the window", () => {
     expect(one(".title").textContent?.trim()).toBe("Settings");             // as the app asked (app-view-settings)
     click(button("Back"));
     expect(text(".guide h2")).toEqual(["Grant permissions"]);     // a model is ready: the next step
-    click(one(".later"));
+    click(one(".later button"));
     expect(text(".bubbled .words")).toEqual(["I opened the calculator.", "open the calculator"]);    // by name
     expect(text("header .status")).toEqual(["Not connected"]);       // as the app says (app-core)
   });
@@ -236,12 +236,26 @@ describe("the window", () => {
     expect(all("textarea").length).toBe(1);
   });
 
+  it("picks from a pop-up among a provider's many models, the one in use chosen in it", () => {
+    settings();
+    const status = sample<P.Show>("show-providers").providers;
+    const many = Array.from({ length: 9 }, (_, i) => ({ provider: "openai", title: "OpenAI", model: `gpt-${i}`,
+                                                        on: i === 4 }));
+    show({ providers: { ...status, models: many } });
+    const select = one('select[aria-label="OpenAI"]') as HTMLSelectElement;
+    expect([all(".item.model").length, select.value]).toEqual([1, "gpt-4"]);
+    select.value = "gpt-7";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(sent).toEqual([{ kind: "use", provider: "openai", set: { model: "gpt-7" } }]);
+  });
+
   it("connects a provider: a key typed goes once, and a sign-in is asked for where one is needed", () => {
     show(sample("show-providers"));
     settings();
     const head = (title: string) => all(".provider .head").find((e) => e.querySelector(".title")?.textContent === title)!;
     click(head("Claude"));
     expect(text(".provider .set")).toEqual(["not set"]);
+    expect(document.activeElement).toBe(one('.provider input[type="password"]'));      // the key it needs, to type in
     const use = () => all(".provider .actions button").find((b) => b.textContent === "Use") as HTMLButtonElement;
     expect(use().disabled).toBe(true);
     const key = one('.provider input[type="password"]') as HTMLInputElement;
@@ -565,7 +579,7 @@ describe("the first start's guide", () => {
 
   it("goes straight to the conversation on Later, and opens again only from the settings", () => {
     show({ providers: first });
-    click(one(".later"));
+    click(one(".later button"));
     expect(all(".guide")).toEqual([]);
     show(sample("app-permissions"));
     expect(all(".guide")).toEqual([]);                                       // closed for this session
@@ -578,13 +592,13 @@ describe("the first start's guide", () => {
     const speech = { use: "", providers: ready.speech!.providers };
     show({ providers: { ...first, speech } });
     sent.length = 0;
-    click(one(".later"));
+    click(one(".later button"));
     expect(sent).toEqual([{ kind: "use", provider: speech.providers[0].id, set: {} }]);
     show({ providers: { ...first, speech: { ...speech, use: speech.providers[0].id } } });
     sent.length = 0;
     settings();
     click(all(".item").find((e) => e.textContent?.includes("Finish setup"))!);
-    click(one(".later"));
+    click(one(".later button"));
     expect(sent.filter((e) => (e as { kind: string }).kind === "use")).toEqual([]);   // picked already: kept
   });
 

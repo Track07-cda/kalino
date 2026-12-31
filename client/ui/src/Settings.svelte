@@ -4,7 +4,8 @@
   import type * as P from "./gen/protocol";
   import { send, tr } from "./host";
   import { TONES } from "./look";
-  import { atDefault, card, changeKeys, choose, configure, folderName, label, listed, pick, shelves, shown, update }
+  import { atDefault, card, changeKeys, choose, configure, folderName, label, listed, LISTED, pick, shelves, shown,
+           update }
     from "./settings";
   import Icon from "./Icon.svelte";
   import Popup from "./Popup.svelte";
@@ -33,6 +34,7 @@
   /** The settings the core sends for one part of the page: the general ones, with the model in use, the voice, the
    *  records. */
   const grouped = (group: P.Item["group"]) => config.filter((i) => i.group === group && listed(i, keys));
+  const picked = (models: P.Status["models"]) => models.find((m) => m.on);      // a provider's model in use, if one is
 
   const updating = $derived(update(status));
 </script>
@@ -116,12 +118,22 @@
         <div class="list">
           {#each shelves(status) as shelf, i (i)}
             <div class="shelf">{shelf.title}</div>
-            {#each shelf.models as m, j (j)}
-              <button class={["item", "model", { on: m.on }]} aria-pressed={m.on} onclick={() => send(pick(m))}>
-                <Icon name={m.on ? "ok" : "circle"} size={14}/>
-                <span>{m.model}</span>
-              </button>
-            {/each}
+            {#if shelf.models.length > LISTED}
+              <div class={["item", "model", { on: !!picked(shelf.models) }]}>
+                <Icon name={picked(shelf.models) ? "ok" : "circle"} size={14}/>
+                <span class="grow"></span>
+                <Popup label={shelf.title} value={picked(shelf.models)?.model ?? ""} choices={shelf.models.map((m) => m.model)}
+                       placeholder={tr("Choose")}
+                       onchange={(v) => { const m = shelf.models.find((x) => x.model === v); if (m) send(pick(m)); }}/>
+              </div>
+            {:else}
+              {#each shelf.models as m, j (j)}
+                <button class={["item", "model", { on: m.on }]} aria-pressed={m.on} onclick={() => send(pick(m))}>
+                  <Icon name={m.on ? "ok" : "circle"} size={14}/>
+                  <span>{m.model}</span>
+                </button>
+              {/each}
+            {/if}
           {:else}
             <div class="empty">{tr("No models available")}</div>
           {/each}
