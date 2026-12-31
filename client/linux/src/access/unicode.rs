@@ -260,6 +260,13 @@ impl Access {
         line_break(&Dbus(&conn, WINDOW), window, target, tap)
     }
 
+    pub(crate) fn ascii_before_unicode(
+        &self, window: &str, target: Option<&Node>, length: usize, send: impl FnOnce() -> Result<()>,
+    ) -> Result<Node> {
+        let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
+        ascii_prefix(&Dbus(&conn, WINDOW), window, target, length, send)
+    }
+
     pub(crate) fn insert_unicode(
         &self, window: &str, target: Option<&Node>, text: &str, more: bool, check: impl Fn() -> Result<()>,
         paste: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<()>,
@@ -307,6 +314,38 @@ fn tab_destination(from: Focus, until: Instant, mut focused: impl FnMut() -> Opt
         sleep(Duration::from_millis(10));
     }
     Err(Error::Unable(UNCONFIRMED.into()))
+}
+
+// A multiline editor can process a run of portal key events in several batches. Account for
+// the whole printable ASCII run before taking the baseline for Return, never just the first key.
+fn ascii_prefix(
+    bus: &impl Editor, window: &str, target: Option<&Node>, length: usize, send: impl FnOnce() -> Result<()>,
+) -> Result<Node> {
+    let before = checked_field(bus, window, target)?;
+    if !before.multiline {
+        send()?;
+        return Ok(before.node);
+    }
+    let (caret, count) = before.position.ok_or_else(changed)?;
+    let added = i32::try_from(length).map_err(|_| changed())?;
+    let after = count.checked_add(added).ok_or_else(changed)?;
+    let end = caret + added;
+    let unconfirmed = || Error::Unable(UNCONFIRMED.into());
+    send().map_err(|_| unconfirmed())?;
+    let until = Instant::now() + TIMEOUT * 3;
+    while Instant::now() < until {
+        let mut now = bus.field(false).ok_or_else(unconfirmed)?;
+        let (at, size) = now.position.ok_or_else(unconfirmed)?;
+        now.position = before.position;
+        if now != before || !(caret..=end).contains(&at) || !(count..=after).contains(&size) {
+            break;
+        }
+        if (at, size) == (end, after) {
+            return Ok(before.node);
+        }
+        sleep(Duration::from_millis(10));
+    }
+    Err(unconfirmed())
 }
 
 // Return can leave focus in a multiline editor. Wait for the line break there or a new field.
@@ -592,6 +631,37 @@ mod tests {
         for (window, target) in [(":1.4/window", None), ("", Some(&other.node))] {
             let bus = Mock::new([Some(field())]);
             assert!(insert(&bus, window, target, "汉", false, || Ok(()), |_| panic!("unexpected paste")).is_err());
+            assert!(bus.writes.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn delayed_ascii_and_return_must_each_finish_before_chinese_is_inserted() {
+        let at = |n| Some(Field { multiline: true, position: Some((2 + n, 5 + n)), ..field() });
+        let bus = Mock::new([
+            at(0), at(0), at(2), at(5), // Hello arrives as He and llo
+            at(5), at(5), at(6),        // Return
+            at(6), at(6), at(8),        // 你好
+        ]);
+        let here = ascii_prefix(&bus, "", None, "Hello".len(), || Ok(())).unwrap();
+        let next = line_break(&bus, "", Some(&here), || {
+            assert_eq!(bus.readings.borrow().len(), 5);
+            Ok(())
+        }).unwrap();
+        insert(&bus, "", Some(&next), "你好", false, || Ok(()), |_| panic!("unexpected paste")).unwrap();
+        assert_eq!(*bus.writes.borrow(), [(8, "你好".into(), 6)]);
+    }
+
+    #[test]
+    fn an_incomplete_ascii_prefix_cannot_be_confirmed_by_another_field() {
+        let start = Field { multiline: true, ..field() };
+        let partial = Field { position: Some((4, 7)), ..start.clone() };
+        let mut other = Field { position: Some((7, 10)), ..start.clone() };
+        other.node.1 = "/other".try_into().unwrap();
+        for last in [None, Some(other)] {
+            let bus = Mock::new([Some(start.clone()), Some(partial.clone()), last]);
+            let result = ascii_prefix(&bus, "", None, 5, || Ok(()));
+            assert!(matches!(result, Err(Error::Unable(why)) if why == UNCONFIRMED));
             assert!(bus.writes.borrow().is_empty());
         }
     }

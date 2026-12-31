@@ -380,12 +380,12 @@ impl Wayland {
                 }
                 Typed::Key(k) => self.tap(s, symbol(k)?)?,
                 Typed::Text(t) if keyed(&t) => {
-                    if let (true, Some(node)) = (before_unicode, &target) {
-                        self.access.confirm_focus(node)?;
-                    }
                     let _off = ime::off();
-                    for ch in t.chars() {
-                        self.tap(s, Keysym::from_char(ch).raw())?;
+                    let send = || t.chars().try_for_each(|ch| self.tap(s, Keysym::from_char(ch).raw()));
+                    if before_unicode {
+                        target = Some(self.access.ascii_before_unicode(&a.window, target.as_ref(), t.len(), send)?);
+                    } else {
+                        send()?;
                     }
                 }
                 Typed::Text(t) => {
