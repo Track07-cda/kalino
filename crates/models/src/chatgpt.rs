@@ -1,5 +1,6 @@
-//! ChatGPT plans through Sign in with ChatGPT: the stored grant, and the Responses API on the user's plan.
+//! OpenAI's Responses API, on the user's ChatGPT plan (Sign in with ChatGPT: the stored grant) or with an API key.
 //!
+//! An API key goes here too (KEYED): OpenAI's newer models turn tools with thinking down in Chat Completions.
 //! Open-source apps that run on the user's own machine may spend the user's ChatGPT plan (Plus or Pro) with the user's
 //! consent (developers.openai.com/siwc/token-sharing-open-source). The grant holds an access token that lasts an hour
 //! and a refresh token that rotates, so every process on the machine reads and refreshes that one grant, one at a
@@ -26,8 +27,8 @@ use serde_json::{json, Map, Value};
 use tungstenite::{Message, WebSocket};
 
 use crate::api::{self, lock, Header, Stop};
-use crate::reply::{effort_instead, Asked, Client, Error, Grew, Piece, Reply};
-use crate::spend::Ledger;
+use crate::reply::{as_account, effort_instead, Asked, Client, Error, Grew, Piece, Reply};
+use crate::spend::{counted, Ledger};
 use crate::values::{self, count, or};
 
 /// OpenAI's sign-in, and its plan's scope: each written once, the addresses and scopes made of them.
@@ -46,7 +47,8 @@ pub const AUTHORIZE: &str = concat!(issuer!(), "/api/accounts/authorize");
 pub const TOKEN: &str = concat!(issuer!(), "/api/accounts/oauth/token");
 pub const JWKS: &str = concat!(issuer!(), "/.well-known/jwks.json");
 pub const API: &str = "https://api.openai.com/v1";
-pub const SOCKET: &str = "wss://api.openai.com/v1/responses";
+/// The APIs a key reaches on the Responses API, at their own address (on_responses).
+pub const KEYED: [&str; 1] = ["openai"];
 pub const SOCKET_LIFE: f64 = 55.0 * 60.0;   // seconds a connection is used for: the API ends one at 60 minutes
 pub const SOCKETS: usize = 4;               // connections at most: one for each request under way at once
 /// Seconds a request given up may go on before its connection is closed. A step's reply is in by about two, so one
@@ -446,6 +448,27 @@ pub trait Tokens: Send + Sync {
     /// A new access token. `used` is the refresh token the caller saw: when another process has refreshed meanwhile,
     /// its token is taken instead of asking again.
     fn refresh(&self, used: &str) -> Result<String, Error>;
+    /// Whether a token turned down may be refreshed into one taken: a grant's may, a key never changes.
+    fn renews(&self) -> bool {
+        true
+    }
+}
+
+/// An API key: it never changes, so a refusal of it is told at once, as it came.
+pub struct Key(pub String);
+
+impl Tokens for Key {
+    fn token(&self) -> Result<String, Error> {
+        Ok(self.0.clone())
+    }
+
+    fn refresh(&self, _used: &str) -> Result<String, Error> {
+        Ok(self.0.clone())
+    }
+
+    fn renews(&self) -> bool {
+        false
+    }
 }
 
 /// The stored grant, its access token refreshed when it is about to end; kept in `store`.
@@ -608,11 +631,12 @@ pub struct Sockets {
     pub most: usize,
     pool: Mutex<Pool>,
     turn: Condvar,
+    refused: Mutex<Option<(String, Error)>>,   // a token turned away ahead, and why
 }
 
 impl Sockets {
     pub fn new(url: &str, most: usize) -> Sockets {
-        Sockets { url: url.into(), most, pool: Mutex::default(), turn: Condvar::new() }
+        Sockets { url: url.into(), most, pool: Mutex::default(), turn: Condvar::new(), refused: Mutex::default() }
     }
 
     /// Whether a request is waiting for a connection: one given up should free its own at once.
@@ -658,7 +682,9 @@ impl Sockets {
                 p.waiting -= 1;                         // and look at `stop` again
             }
         }
-        self.dial(token, timeout).inspect_err(|_| self.give(None, false, false))
+        // turned away ahead: told at once, no second dial
+        let refused = lock(&self.refused).take().filter(|(t, _)| t == token).map(|(_, e)| e);
+        refused.map_or_else(|| self.dial(token, timeout), Err).inspect_err(|_| self.give(None, false, false))
     }
 
     /// One opened in the background for a request about to come, when none is open or being opened: the first
@@ -681,7 +707,11 @@ impl Sockets {
         }
         let me = self.clone();
         let started = std::thread::Builder::new().name("connect".into()).spawn(move || {
-            let s = token().and_then(|t| me.dial(&t, timeout)).ok();     // else the request itself will say why
+            let s = token().and_then(|t| me.dial(&t, timeout).inspect_err(|e| {
+                if matches!(e, Error::Api(api::Error::Api(a)) if a.status == 401) {
+                    *lock(&me.refused) = Some((t.clone(), e.clone()));     // the request says why, without a dial
+                }
+            })).ok();
             me.give(s, true, false);
         });
         if started.is_err() {
@@ -732,23 +762,29 @@ enum Exchange {
     Closed,
 }
 
-pub struct ChatGPTClient {
+pub struct ResponsesClient {
     pub model: String,
     pub session: Arc<dyn Tokens>,
     pub timeout: f64,
     pub keep_reasoning: bool,            // ask for encrypted reasoning so it can go back in the next request
     pub sockets: Arc<Sockets>,
     pub drop_after: f64,                 // DROP_AFTER, but in the tests
+    pub ledger: Option<Ledger>,          // a key's calls counted against its cap; None on the plan, which pays
     fast: AtomicBool,                    // each request asks for FAST_TIER (set_fast)
     without: Mutex<HashSet<String>>,     // request fields the plan turned down once
     efforts: Mutex<HashMap<String, String>>,   // an effort the model turned down -> the one it takes instead
 }
 
-impl ChatGPTClient {
-    pub fn new(model: &str, session: Arc<dyn Tokens>, sockets: Arc<Sockets>) -> ChatGPTClient {
-        ChatGPTClient { model: model.into(), session, timeout: 120.0, keep_reasoning: true, sockets,
-                        drop_after: DROP_AFTER, fast: AtomicBool::new(false), without: Mutex::default(),
+impl ResponsesClient {
+    pub fn new(model: &str, session: Arc<dyn Tokens>, sockets: Arc<Sockets>) -> ResponsesClient {
+        ResponsesClient { model: model.into(), session, timeout: 120.0, keep_reasoning: true, sockets,
+                        drop_after: DROP_AFTER, ledger: None, fast: AtomicBool::new(false), without: Mutex::default(),
                         efforts: Mutex::default() }
+    }
+
+    /// An error as the key's account's when it says something about it (a key's calls); the plan's as it came.
+    fn told(&self, e: Error) -> Error {
+        if self.ledger.is_some() { as_account(e) } else { e }
     }
 
     /// The plan's catalog as it comes: {"models": [{"slug", "visibility", "service_tiers", ...}]}, not the API's usual
@@ -821,10 +857,10 @@ impl ChatGPTClient {
                     Ok(Message::Binary(b)) => String::from_utf8_lossy(&b).into_owned(),
                     Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => continue,
                     Err(tungstenite::Error::Io(e)) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                        return Err(api::Error::Timeout("the plan's reply: timed out".into()).into());
+                        return Err(api::Error::Timeout("the reply timed out".into()).into());
                     }
                     Ok(Message::Close(_)) | Err(_) if heard => {
-                        return Err(api::Error::Cut("the plan's connection closed during the reply".into()).into());
+                        return Err(api::Error::Cut("the connection closed during the reply".into()).into());
                     }
                     Ok(Message::Close(_)) | Err(_) => return Ok(Exchange::Closed),
                 };
@@ -838,7 +874,7 @@ impl ChatGPTClient {
                     let code = e.get("error").and_then(|x| x.get("code")).and_then(Value::as_str);
                     keep = code != Some(CONNECTION_LIMIT) && e.get("status").and_then(Value::as_i64) != Some(401);
                     let status = count(or(&e, "status")) as u16;
-                    return Err(api::Error::Api(api::ApiError::new(status, &values::dumps(&e), SOCKET)).into());
+                    return Err(api::Error::Api(api::ApiError::new(status, &values::dumps(&e), &self.sockets.url)).into());
                 }
                 if kind == "response.output_item.added" {
                     if first == 0.0 {
@@ -858,7 +894,7 @@ impl ChatGPTClient {
                     let resp = or(&e, "response").cloned().unwrap_or(json!({}));
                     if kind == "response.failed" {
                         let error = json!({"error": or(&resp, "error").cloned().unwrap_or(json!({}))});
-                        return Err(api::Error::Api(api::ApiError::new(400, &values::dumps(&error), SOCKET)).into());
+                        return Err(api::Error::Api(api::ApiError::new(400, &values::dumps(&error), &self.sockets.url)).into());
                     }
                     return Ok(Exchange::Done(resp, std::mem::take(&mut done), first));
                 }
@@ -891,17 +927,26 @@ impl ChatGPTClient {
             if self.fast.load(Ordering::SeqCst) && !lock(&self.without).contains("service_tier") {
                 kw.insert("service_tier".into(), json!(FAST_TIER));
             }
-            let t0 = Instant::now();
-            let e = match self.exchange(&kw, t0, apart, stop, grew) {
-                Ok(Exchange::Done(resp, done, first)) => return Ok(reply(&resp, done, first, t0)),
-                Ok(Exchange::Closed) => {              // the API closed it while it waited, and likely the others too
-                    self.sockets.clear();
-                    continue;
+            // a key's call is counted (spend::counted) and, as chat's, not given up once sent
+            let free = self.ledger.is_none();
+            let paid = counted(self.ledger.as_ref(), &self.model, |call| {
+                for _ in 0..4 {
+                    let t0 = Instant::now();
+                    if let Exchange::Done(resp, done, first) = self.exchange(&kw, t0, apart, stop.filter(|_| free), grew)? {
+                        let r = reply(&resp, done, first, t0);
+                        call.used(r.input_tokens, r.output_tokens, 0, r.cache_read);
+                        return Ok(r);
+                    }
+                    self.sockets.clear();              // the API closed it while it waited, and likely the others too
                 }
+                Err(api::Error::Broken("the request did not go through".into()).into())
+            });
+            let e = match paid {
+                Ok((r, cost)) => return Ok(Reply { cost, ..r }),
                 Err(Error::Api(api::Error::Api(e))) => e,
-                Err(other) => return Err(other),
+                Err(other) => return Err(self.told(other)),
             };
-            if e.status == 401 && !refreshed {
+            if e.status == 401 && !refreshed && self.session.renews() {
                 refreshed = true;
                 self.session.refresh("")?;
                 self.sockets.clear();
@@ -930,7 +975,7 @@ impl ChatGPTClient {
             if [NOT_ELIGIBLE, LIMIT, UNSUPPORTED].contains(&code.as_str()) {
                 return Err(plan_error(&code, if e.message.is_empty() { &e.text } else { &e.message }));
             }
-            return Err(api::Error::Api(e).into());
+            return Err(self.told(api::Error::Api(e).into()));
         }
         Err(api::Error::Broken("the request did not go through".into()).into())
     }
@@ -978,7 +1023,7 @@ fn reply(resp: &Value, done: BTreeMap<i64, Value>, first: f64, t0: Instant) -> R
     }
 }
 
-impl Client for ChatGPTClient {
+impl Client for ResponsesClient {
     fn model(&self) -> &str {
         &self.model
     }
@@ -994,7 +1039,7 @@ impl Client for ChatGPTClient {
     }
 
     fn ledger(&self) -> Option<&Ledger> {
-        None                             // the subscription pays: nothing to count
+        self.ledger.as_ref()
     }
 
     fn send(&self, asked: &Asked, stop: Option<&Stop>, grew: Option<Grew>) -> Result<Reply, Error> {
@@ -1021,9 +1066,15 @@ impl Client for ChatGPTClient {
     }
 }
 
-/// The plan's socket pool as it is made for the user: OpenAI's address, SOCKETS at most.
-pub fn sockets() -> Arc<Sockets> {
-    Arc::new(Sockets::new(SOCKET, SOCKETS))
+/// Whether an API key goes on the Responses API: OpenAI's own address only; relays speak Chat Completions.
+pub fn on_responses(kind: &str, url: &str) -> bool {
+    KEYED.contains(&kind) && url.trim_end_matches('/') == API
+}
+
+/// The socket pool for the Responses API of the API at `api` (API: OpenAI's), SOCKETS at most.
+pub fn sockets(api: &str) -> Arc<Sockets> {
+    let socket = api.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+    Arc::new(Sockets::new(&format!("{}/responses", socket.trim_end_matches('/')), SOCKETS))
 }
 
 /// A session on the grant kept in `path` (store() for the user's).

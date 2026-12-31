@@ -97,10 +97,16 @@ pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhi
 /// thinking off (chat's SWITCHED), it is off.
 pub const LEAST: &str = "minimal";
 
-/// The reasoning effort to ask for once a model has turned `asked` down, from the ones its refusal names ("...
-/// Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."): for "minimal", which asks for as little as
-/// there is, the least of them; else the nearest one up (the most, when none is up). "" when the refusal names none.
+/// The reasoning effort to ask for once a model has turned `asked` down: the one its refusal says to set ("... set
+/// 'reasoning_effort' to 'none'.": OpenAI's newer models, whose tools take no thinking in Chat Completions); else from
+/// the ones it names ("... Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."), for "minimal", which
+/// asks for as little as there is, the least of them, else the nearest one up (the most, when none is up). "" when the
+/// refusal names none.
 pub fn effort_instead(refusal: &str, asked: &str) -> String {
+    let said = refusal.split_once("'reasoning_effort' to '").and_then(|(_, after)| after.split('\'').next());
+    if let Some(e) = said.filter(|e| EFFORTS.contains(e)) {
+        return e.to_string();
+    }
     let named = refusal.split_once("upported values are:").map_or("", |(_, after)| after);
     let took: Vec<&str> = EFFORTS.into_iter().filter(|e| named.contains(&format!("'{e}'"))).collect();
     let Some(at) = EFFORTS.iter().position(|e| *e == asked) else { return String::new() };

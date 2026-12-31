@@ -109,9 +109,9 @@ fn dialect_of(kind: &str, model: &str, session: &Options) -> Result<String, Sett
     })
 }
 
-/// A planner on provider `kind` with its settings, as the session is set (Python's planner_for): the ChatGPT plan, Claude
-/// and the APIs in OpenAI's Chat Completions form (a model on one's own server that is no Qwen too) are the planner
-/// crate's hosted planners; a Qwen on one's own server its VLMPlanner. A paid API's spending is counted in its ledger
+/// A planner on provider `kind` with its settings, as the session is set (Python's planner_for): the ChatGPT plan and
+/// OpenAI's key (the Responses API), Claude and the APIs in OpenAI's Chat Completions form (a model on one's own server
+/// that is no Qwen too) are the planner crate's hosted planners; a Qwen on one's own server its VLMPlanner. A paid API's spending is counted in its ledger
 /// (the session's --spend-ledger, else the provider's) and kept under its cap; an API the user defined without its
 /// prices is not counted: it bills them itself. `machine`: the computer to drive, which the model is told of, as it is
 /// told the model it runs on (providers' runs_on): of the planner a session starts with, and of each one the user picks
@@ -119,7 +119,7 @@ fn dialect_of(kind: &str, model: &str, session: &Options) -> Result<String, Sett
 /// thinks with its own switch (models' SWITCHED), and held to the session's thinking cap for an API by it
 /// (api_think_cap: kalino start's, or --think-cap's); a Qwen to think_cap, by its server.
 pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -> Result<Made, String> {
-    use kalino_models::chatgpt::{ChatGPTClient, Session, Sockets, SOCKET, SOCKETS};
+    use kalino_models::chatgpt::{on_responses, sockets, ResponsesClient, Session, API};
     use kalino_models::reply::Client;
     use kalino_planner::hosted::{HostedPlanner, Settings as Hosted};
     let hosted = |planner: Arc<dyn Planner>, name: &'static str| Ok(Made { planner, name, server: None, fast: None, note: String::new() });
@@ -145,9 +145,9 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
     let format = || kalino_planner::chatgpt::ChatGPT::new(session.act_most.max(1) as usize);
     if kind == "chatgpt" {
         let account = Arc::new(Session::new(Path::new(&session.chatgpt_store).to_path_buf()));
-        let client = ChatGPTClient::new(&model, account, Arc::new(Sockets::new(SOCKET, SOCKETS)));
+        let client = ResponsesClient::new(&model, account, sockets(API));
         // as Codex: fast mode asked for unless the plan's catalog says the model has none
-        let fast = client.set_fast(session.fast && !matches!(client.offers_fast(kalino_models::chatgpt::API), Ok(Some(false))));
+        let fast = client.set_fast(session.fast && !matches!(client.offers_fast(API), Ok(Some(false))));
         let note = if session.fast && !fast {
             tr("The plan has no fast mode for {model}; it runs at normal speed", &[("model", &model)])
         } else {
@@ -177,6 +177,9 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
         return hosted(Arc::new(HostedPlanner::new(Box::new(client), kalino_planner::claude::Claude, settings)),
                       "ClaudePlanner");
     }
+    if on_responses(kind, &url) {
+        return hosted(responses_planner(&model, &key, &url, ledger, format(), chat), "ChatGPTPlanner");
+    }
     if chat_form(kind, &model, &store).map_err(fails)? {   // an API, or a server's model that is no Qwen
         // The APIs in APIS come whole but where the actions are to run as they are read (--stream-acts), and for
         // DeepSeek's under a thinking cap, which are counted as they come (chat's think_cap).
@@ -203,6 +206,16 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
     };
     Ok(Made { planner: Arc::new(VLMPlanner::new(s)), name: "VLMPlanner", server: Some((backend.to_string(), resend)), fast: None,
               note: String::new() })
+}
+
+/// A planner on the Responses API with an API key.
+fn responses_planner(model: &str, key: &str, url: &str, ledger: Option<kalino_models::spend::Ledger>,
+                     format: kalino_planner::chatgpt::ChatGPT, settings: kalino_planner::hosted::Settings)
+                     -> Arc<dyn Planner> {
+    use kalino_models::chatgpt::{sockets, Key, ResponsesClient};
+    let mut client = ResponsesClient::new(model, Arc::new(Key(key.into())), sockets(url));
+    client.ledger = ledger;
+    Arc::new(kalino_planner::hosted::HostedPlanner::new(Box::new(client), format, settings))
 }
 
 /// The engine of this program.

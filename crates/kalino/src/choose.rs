@@ -352,7 +352,7 @@ pub fn plan_sign_in(store: &Path, port: u16, open_browser: bool) -> bool {
 pub fn plan_models(store: &Path) -> Result<Vec<String>, Box<kalino_models::reply::Error>> {
     use std::sync::Arc;
     let session: Arc<dyn chatgpt::Tokens> = Arc::new(chatgpt::Session::new(store.to_path_buf()));
-    chatgpt::ChatGPTClient::new("", session, Arc::new(chatgpt::Sockets::new(chatgpt::SOCKET, chatgpt::SOCKETS)))
+    chatgpt::ResponsesClient::new("", session, chatgpt::sockets(chatgpt::API))
         .models(chatgpt::API).map_err(Box::new)
 }
 
