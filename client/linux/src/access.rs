@@ -984,9 +984,9 @@ impl Access {
             let click = a.kind == "click" && a.int("count").unwrap_or(1) == 1
                 && a.string("button").is_none_or(|b| b.is_empty() || b == "left");
             let typing = a.kind == "type" && a.string("text").is_some_and(|t| !t.is_ascii());
-            let state = if click || typing { bus.states(&n).ok()? } else { 0 };
+            let state = if click || typing { bus.states(&n).unwrap_or_default() } else { 0 };
             let field = click && (state & EDITABLE != 0
-                || matches!(bus.role(&n).ok()?.as_str(), "entry" | "text" | "password text"));
+                || matches!(bus.role(&n).ok()?.as_str(), "entry" | "text" | "password text" | "terminal"));
             let target = (typing || field).then(|| n.clone());
             // Grabbing focus again can select the whole entry or move its caret.
             if target.is_some() && state & FOCUSED != 0 {

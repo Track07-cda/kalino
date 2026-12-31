@@ -723,8 +723,11 @@ impl Desktop for Wayland {
         self.generation.load(SeqCst)
     }
     fn observed(&self, generation: u64) {
-        *self.action.lock().unwrap() = None;
-        self.observed.store(generation, SeqCst)
+        // A read-ahead observation can land between click(ref) and type. Only a takeover or a
+        // new session invalidates their link before the next action consumes it.
+        if self.observed.swap(generation, SeqCst) != generation {
+            *self.action.lock().unwrap() = None;
+        }
     }
     fn check_input(&self, generation: u64) -> Result<(), Error> {
         if self.generation() != generation {
