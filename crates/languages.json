@@ -146,6 +146,7 @@
       "Hold {key}": "按住 {key}",
       "I could not get it done as asked: {why}": "未能按要求完成：{why}",
       "I could not make out what you said; say it again. If that does not help, press Ctrl-C and run kalino again.": "未能识别语音，请重说一遍。如仍无法识别，请按 Ctrl-C 后重新运行 kalino。",
+      "I'm Kalino. Welcome.": "我是 Kalino，欢迎使用。",
       "If asked to quit the terminal, choose Later. Setup continues automatically.": "如系统提示退出终端，请选择“稍后”。授权完成后将自动继续。",
       "If asked to quit the terminal, choose Later. This goes on by itself.": "如系统提示退出终端，请选择“稍后”。授权完成后将自动继续。",
       "If no browser opened, open this address:": "如果浏览器未自动打开，请访问以下地址：",

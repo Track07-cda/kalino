@@ -1,14 +1,22 @@
 // What the island shows: the words heard, the model at work, its replies.
 import { describe, expect, it } from "vitest";
 import type * as P from "../../client/ui/src/gen/protocol";
-import { DONE_FOR, HEARD_FOR, hearing, phase, readFor, THINK_FOR, type Seen } from "../../client/ui/src/island";
+import { DONE_FOR, HEARD_FOR, HELLO_FOR, hearing, phase, readFor, THINK_FOR, type Seen } from "../../client/ui/src/island";
 
 const state = (s: P.State["state"], label = ""): P.State => ({ state: s, status: s, label });
 const seen = (s: Partial<Seen>): Seen => ({
-  listening: true, state: null, stateAt: 0, caption: "", captionAt: 0, userAt: 0, reply: "", replyAt: 0, now: 100, ...s,
+  listening: true, state: null, stateAt: 0, caption: "", captionAt: 0, userAt: 0, reply: "", replyAt: 0, helloAt: -100,
+  now: 100, ...s,
 });
 
 describe("the island", () => {
+  it("greets the user as it comes up, unless something else is under way", () => {
+    expect(phase(seen({ helloAt: 98 }))).toBe("hello");
+    expect(phase(seen({ helloAt: 100 - HELLO_FOR }))).toBe("on");                         // for a few seconds
+    expect(phase(seen({ helloAt: 98, caption: "open", captionAt: 99 }))).toBe("on");      // the user's words first
+    expect(phase(seen({ helloAt: 98, state: state("Acting", "Click Save"), stateAt: 99 }))).toBe("acting");
+  });
+
   it("shows the words heard beside the step under way", () => {
     const acting = seen({ state: state("Acting", "Click Save"), stateAt: 90, caption: "stop", captionAt: 99 });
     expect([phase(acting), hearing(acting)]).toEqual(["acting", true]);

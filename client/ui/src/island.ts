@@ -2,13 +2,15 @@
 import type * as P from "./gen/protocol";
 import { tr } from "./host";
 
-export type Phase = "off" | "on" | "thinking" | "acting" | "asking" | "stuck" | "replied" | "done";
+export type Phase = "off" | "on" | "hello" | "thinking" | "acting" | "asking" | "stuck" | "replied" | "done";
 
 /** Seconds the words heard stay, and the least a reply stays. */
 export const HEARD_FOR = 2.5;
 export const DONE_FOR = 5;
 /** Seconds the island waits for the model after the user's words. */
 export const THINK_FOR = 10;
+/** Seconds the island greets the user once it is up. */
+export const HELLO_FOR = 5;
 
 export interface Seen {
   listening: boolean;
@@ -20,6 +22,8 @@ export interface Seen {
   userAt: number;
   reply: string;
   replyAt: number;
+  /** When the island came up, the greeting's start. */
+  helloAt: number;
   now: number;
 }
 
@@ -67,6 +71,9 @@ export function phase(s: Seen): Phase {
   }
   if (reading) {
     return "replied";
+  }
+  if (s.now - s.helloAt < HELLO_FOR && !hearing(s)) {     // just up, and nothing else to show: it says hello
+    return "hello";
   }
   return s.listening ? "on" : "off";
 }

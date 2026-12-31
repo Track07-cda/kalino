@@ -20,9 +20,11 @@
   let notch = $state([0, 0]);
   let open = $state(false);
   let now = $state(Date.now() / 1000);
+  let helloAt = $state(Date.now() / 1000);    // the island just came up: it greets the user first
+  requestAnimationFrame(() => (helloAt = Date.now() / 1000));     // from its first frame on the screen
 
   const seconds = () => Date.now() / 1000;
-  const seen: Seen = $derived({ listening, state: run, stateAt, caption, captionAt, userAt, reply, replyAt, now });
+  const seen: Seen = $derived({ listening, state: run, stateAt, caption, captionAt, userAt, reply, replyAt, helloAt, now });
   const shown = $derived(phase(seen));
   const hears = $derived(hearing(seen));
   const waves = $derived(bars(level));
@@ -148,6 +150,8 @@
 {#snippet saying(inCard: boolean)}
   {#if shown === "thinking"}
     {@render thinking()}
+  {:else if shown === "hello"}
+    <span class="said hello">{tr("I'm Kalino. Welcome.")}</span>
   {:else if shown === "acting"}
     <span class="dot teal"></span>
     <span class="text step">{run?.label || run?.status}</span>
@@ -360,6 +364,12 @@
     line-clamp: 5;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }
+  .said.hello {                          /* the greeting as Kalino comes up: the island at its largest */
+    padding: 6px 4px 4px;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
   }
   .open .said {
     display: block;                        /* the whole reply while the pointer rests on it */
