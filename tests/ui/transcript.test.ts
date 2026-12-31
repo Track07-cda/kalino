@@ -12,20 +12,28 @@ const cases = JSON.parse(readFileSync(join(import.meta.dirname, "..", "data", "t
 
 describe("the user's talk", () => {
   it("goes in the lines the shared cases say", () => {
-    expect(cases.talk.length).toBeGreaterThanOrEqual(5);
+    expect(cases.talk.length).toBeGreaterThanOrEqual(7);
     for (const c of cases.talk) {
       const t = new Transcript();
       const out: string[] = [];
+      let lines = 0;                               // the conversation's lines so far
+      const place = new Map<number, number>();     // each of the user's lines' place among them, from 1
       for (const piece of c.said) {
         if (piece === null) {
           t.broken();
           out.push("|");
+          lines++;
           continue;
         }
         const heard = t.hear(piece[1], piece[0]);
-        if (heard) {
-          out.push(`${heard.last ? "=" : "+"} ${heard.text}`);
+        if (!heard) {
+          continue;
         }
+        if (heard.fresh) {
+          place.set(heard.line, ++lines);
+        }
+        const n = place.get(heard.line)!;
+        out.push(`${heard.fresh ? "+" : n === lines ? "=" : `@${n}`} ${heard.text}`);
       }
       expect(out, JSON.stringify(c.said)).toEqual(c.lines);
     }
@@ -40,8 +48,8 @@ describe("the user's talk", () => {
 
   it("shows a piece that comes once, with no key, on its own", () => {
     const t = new Transcript();
-    expect(t.hear("Open Mail", "")).toEqual({ text: "Open Mail", last: false });
-    expect(t.hear("now", "")).toEqual({ text: "Open Mail now", last: true });
+    expect(t.hear("Open Mail", "")).toEqual({ text: "Open Mail", line: 0, fresh: true });
+    expect(t.hear("now", "")).toEqual({ text: "Open Mail now", line: 0, fresh: false });
     expect(t.hear("", "")).toBeNull();
   });
 });

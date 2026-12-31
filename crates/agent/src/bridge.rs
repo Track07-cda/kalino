@@ -336,16 +336,14 @@ struct Entry {
     slot: String,                               // what a later message rewrites: its kind, a line's key
     text: String,                               // the message as JSON
     line: bool,                                 // a line of the conversation
-    breaks: bool,                               // a line of anything but the user's words: a stretch of talk ends
     once: bool,                                 // the app's own, given to the page once
 }
 
 /// The core's messages for the page, kept so that a page that loads late, or loads again (its process ended), is given
 /// what it would have been given as they came: the lines of the conversation in order, a line sent again under its key
 /// where the page would rewrite it, and the latest of everything else (how the run stands, the providers, each
-/// download, the words heard). The user's words under a key are rewritten in place only within the last stretch of
-/// talk, the line the page rewrites (client/ui's transcript); after another line comes between, they are a line of
-/// their own. A line with no words is given as it comes and not kept. While the page has loaded, each message goes to
+/// download, the words heard). The user's words under a key are rewritten in place too, as the page keeps a piece in
+/// the line it began in (client/ui's transcript). A line with no words is given as it comes and not kept. While the page has loaded, each message goes to
 /// it at once. The app's own messages go in the same order: how it stands (standing), what each says the latest, kept
 /// in one message where the first came and given again to a page that loads again; and the view it asks for (view),
 /// the latest in place of one before it, given once (a page that loads again starts in its own first view).
@@ -353,7 +351,6 @@ struct Entry {
 pub struct ShowLog {
     kept: Vec<Entry>,
     at: HashMap<String, usize>,                 // the latest entry of each slot
-    stretch: usize,                             // where the last stretch of the user's talk begins in kept
     lines: usize,                               // lines with no key so far, each a slot of its own
     standing: Json,                             // what the app has said of how it stands, the latest of each
     loaded: bool,
@@ -388,13 +385,12 @@ impl ShowLog {
                 now.extend(said);
                 if let Some(kept) = json(&json!({"host": now})) {
                     self.standing = now;
-                    self.put(Entry { slot: "host".into(), text: kept, line: false, breaks: false, once: false }, true);
+                    self.put(Entry { slot: "host".into(), text: kept, line: false, once: false }, true);
                 }
             }
             if let Some(view) = view.filter(|_| !self.loaded) {
                 if let Some(asked) = json(&json!({"host": {"view": view}})) {
-                    self.put(Entry { slot: "host view".into(), text: asked, line: false, breaks: false, once: true },
-                             true);
+                    self.put(Entry { slot: "host view".into(), text: asked, line: false, once: true }, true);
                 }
             }
         } else {
@@ -422,7 +418,6 @@ impl ShowLog {
     fn keep(&mut self, k: Shown, message: &Json, text: String) {
         let mut slot = k.name().to_string();
         let mut in_place = true;
-        let mut breaks = false;
         if k == Shown::Download {
             let id = message.get("download").and_then(|d| d.get("id")).and_then(Value::as_str).unwrap_or("");
             slot = format!("{slot} {id}");
@@ -440,10 +435,9 @@ impl ShowLog {
             } else {
                 format!("{}{key}", if user { "user " } else { "keyed " })
             };
-            in_place = !key.is_empty() && (!user || self.at.get(&slot).is_some_and(|&i| i >= self.stretch));
-            breaks = !user;
+            in_place = !key.is_empty();
         }
-        self.put(Entry { slot, text, line: k == Shown::Chat, breaks, once: false }, in_place);
+        self.put(Entry { slot, text, line: k == Shown::Chat, once: false }, in_place);
     }
 
     /// An entry in place of the latest of its slot, where it may be and there is one; else after the rest.
@@ -455,11 +449,7 @@ impl ShowLog {
             }
         }
         self.at.insert(e.slot.clone(), self.kept.len());
-        let breaks = e.breaks;
         self.kept.push(e);
-        if breaks {
-            self.stretch = self.kept.len();
-        }
         if self.kept.len() > ShowLog::MOST + ShowLog::MOST / 4 {
             self.trim();
         }
@@ -478,15 +468,11 @@ impl ShowLog {
         self.index();
     }
 
-    /// Where each slot's latest entry is, and the last stretch of talk, found again in what is kept.
+    /// Where each slot's latest entry is, found again in what is kept.
     fn index(&mut self) {
         self.at.clear();
-        self.stretch = 0;
         for (i, e) in self.kept.iter().enumerate() {
             self.at.insert(e.slot.clone(), i);
-            if e.breaks {
-                self.stretch = i + 1;
-            }
         }
     }
 }

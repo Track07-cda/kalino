@@ -188,9 +188,8 @@ public enum Bridge {
 /// The core's messages for the page, kept so that a page that loads late, or loads again (its process ended), is given
 /// what it would have been given as they came: the lines of the conversation in order, a line sent again under its key
 /// where the page would rewrite it, and the latest of everything else (how the run stands, the providers, each
-/// download, the words heard). The user's words under a key are rewritten in place only within the last stretch of
-/// talk, the line the page rewrites (client/ui transcript.ts); after another line comes between, they are a line of
-/// their own. A line with no words is given as it comes and not kept. While the page has loaded, each message goes to
+/// download, the words heard). The user's words under a key are rewritten in place too, as the page keeps a piece in
+/// the line it began in (client/ui transcript.ts). A line with no words is given as it comes and not kept. While the page has loaded, each message goes to
 /// it at once. The app's own messages go in the same order: how it stands (Bridge.standing), what each says the
 /// latest, kept in one message where the first came and given again to a page that loads again; and the view it asks
 /// for (Bridge.view), the latest in place of one before it, given once (a page that loads again starts in its own
@@ -201,12 +200,10 @@ public struct ShowLog {
         var slot: String                         // what a later message rewrites: its kind, a line's key
         var text: String                         // the message as JSON
         var line = false                         // a line of the conversation
-        var breaks = false                       // a line of anything but the user's words: a stretch of talk ends
         var once = false                         // the app's own, given to the page once
     }
     private var kept: [Entry] = []
     private var at: [String: Int] = [:]          // the latest entry of each slot
-    private var stretch = 0                      // where the last stretch of the user's talk begins in kept
     private var lines = 0                        // lines with no key so far, each a slot of its own
     private var standing: [String: Any] = [:]    // what the app has said of how it stands, the latest of each
     public private(set) var loaded = false
@@ -261,7 +258,6 @@ public struct ShowLog {
     private mutating func keep(_ kind: Shown, _ message: [String: Any], _ text: String) {
         var slot = kind.rawValue
         var inPlace = true
-        var breaks = false
         if kind == .download {
             slot += " " + (((message["download"] as? [String: Any])?["id"] as? String) ?? "")
         } else if kind == .chat {
@@ -273,10 +269,9 @@ public struct ShowLog {
             let user = line["who"] as? String == "user"
             lines += key.isEmpty ? 1 : 0
             slot = key.isEmpty ? "line \(lines)" : (user ? "user " : "keyed ") + key
-            inPlace = !key.isEmpty && (!user || (at[slot] ?? -1) >= stretch)
-            breaks = !user
+            inPlace = !key.isEmpty
         }
-        put(Entry(slot: slot, text: text, line: kind == .chat, breaks: breaks), inPlace: inPlace)
+        put(Entry(slot: slot, text: text, line: kind == .chat), inPlace: inPlace)
     }
 
     /// An entry in place of the latest of its slot, where it may be and there is one; else after the rest.
@@ -287,9 +282,6 @@ public struct ShowLog {
         }
         at[e.slot] = kept.count
         kept.append(e)
-        if e.breaks {
-            stretch = kept.count
-        }
         if kept.count > ShowLog.most + ShowLog.most / 4 {
             trim()
         }
@@ -308,15 +300,11 @@ public struct ShowLog {
         index()
     }
 
-    /// Where each slot's latest entry is, and the last stretch of talk, found again in what is kept.
+    /// Where each slot's latest entry is, found again in what is kept.
     private mutating func index() {
         at = [:]
-        stretch = 0
         for (i, e) in kept.enumerated() {
             at[e.slot] = i
-            if e.breaks {
-                stretch = i + 1
-            }
         }
     }
 }

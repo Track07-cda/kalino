@@ -1,7 +1,7 @@
 //! The user's words as a page shows them (client/ui's transcript.ts), the same rules as the Mac's
 //! (tests/swift/KalinoCoreTests/Transcript.swift): in one line for one stretch of talk, however many pieces the recognizer cut it
-//! into (each piece with a key of its own, its words so far again as more come); anything else ends the stretch, the
-//! user's words after it going in a new line with only what the lines above do not already show. Compiled for the tests
+//! into (each piece with a key of its own, its words so far again as more come); anything else ends the stretch, a
+//! piece that begins after it going in a new line; a piece's words stay in the line it began in. Compiled for the tests
 //! alone: the measure the bridge's tests replay what it keeps for a page against (bridge::ShowLog), checked itself
 //! against the cases every platform's conversation is (tests/data/transcript.json).
 
@@ -10,16 +10,9 @@ use std::collections::HashMap;
 /// The user's words, one stretch of talk at a time.
 #[derive(Default)]
 pub struct Transcript {
-    heard: HashMap<String, String>,     // each piece's words heard so far, by key
-    before: HashMap<String, String>,    // ...and those of them shown in lines above the last
-    pieces: Vec<(String, String)>,      // the last line's, while it is the user's
-}
-
-/// Spaces and the punctuation a piece was cut at, which come off the start of its rest.
-fn edge(c: char) -> bool {
-    c.is_whitespace() || (c.is_ascii_punctuation() && !"$+<=>^`|~".contains(c))
-        || matches!(c as u32, 0x2010..=0x2027 | 0x2030..=0x205E | 0x3000..=0x303F | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20
-                              | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65)
+    lines: Vec<Vec<String>>,                    // each line's pieces' words, in order
+    places: HashMap<String, (usize, usize)>,    // each piece's line and place in it, by key
+    open: bool,                                 // whether the conversation's last line is the user's (the stretch)
 }
 
 /// Whether a character is Chinese, Japanese or Korean, a full-width form, or their punctuation.
@@ -44,33 +37,32 @@ pub fn joined<S: AsRef<str>>(parts: &[S]) -> String {
 impl Transcript {
     /// Something other than the user's words came in the conversation: the stretch of talk is over.
     pub fn broken(&mut self) {
-        self.pieces.clear();
+        self.open = false;
     }
 
-    /// A piece's words so far (`key` empty: a piece that comes once): the text of the line they go in, and whether
-    /// that is the last line, rewritten, or a new one under it; None when there is nothing new to show.
-    pub fn hear(&mut self, text: &str, key: &str) -> Option<(String, bool)> {
-        let at = if key.is_empty() { None } else { self.pieces.iter().position(|p| p.0 == key) };
-        if !key.is_empty() {
-            if at.is_none() {
-                if let Some(said) = self.heard.get(key).cloned() {
-                    self.before.insert(key.into(), said);
-                }
+    /// A piece's words so far (`key` empty: a piece that comes once): the text of the line they go in, that line (its
+    /// number among the user's lines, from 0) and whether it is new; None when there is nothing new to show.
+    pub fn hear(&mut self, text: &str, key: &str) -> Option<(String, usize, bool)> {
+        if let Some(&(line, at)) = self.places.get(key).filter(|_| !key.is_empty()) {
+            if self.lines[line][at] == text {
+                return None;
             }
-            self.heard.insert(key.into(), text.into());
+            self.lines[line][at] = text.to_string();
+            return Some((joined(&self.lines[line]), line, false));
         }
-        let earlier = if key.is_empty() { "" } else { self.before.get(key).map_or("", String::as_str) };
-        let words = if earlier.is_empty() || !text.starts_with(earlier) { text.to_string() } else {
-            text[earlier.len()..].trim_start_matches(edge).to_string()
-        };
-        if words.is_empty() {
+        if text.is_empty() {
             return None;
         }
-        let last = !self.pieces.is_empty();
-        match at {
-            Some(i) => self.pieces[i].1 = words,
-            None => self.pieces.push((key.into(), words)),
+        let fresh = !self.open;
+        if fresh {
+            self.lines.push(Vec::new());
+            self.open = true;
         }
-        Some((joined(&self.pieces.iter().map(|p| p.1.as_str()).collect::<Vec<_>>()), last))
+        let line = self.lines.len() - 1;
+        self.lines[line].push(text.to_string());
+        if !key.is_empty() {
+            self.places.insert(key.to_string(), (line, self.lines[line].len() - 1));
+        }
+        Some((joined(&self.lines[line]), line, fresh))
     }
 }

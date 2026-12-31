@@ -2,11 +2,8 @@
 // agents keep for a page is tested against the same cases): one stretch of talk in one line, rewritten as more words
 // come, however many pieces the recognizer cut it into (each piece comes with a key of its own, its words so far again
 // with each word more it hears). Anything else in the conversation (the assistant's reply, how things stand) ends the
-// stretch: the user's words after it go in a new line, and the words of a piece that the lines above already show stay
-// there, the new line taking only the rest.
-
-/** What comes off the start of the rest of a piece: spaces and the punctuation it was cut at. */
-const EDGE = /^[\s\p{P}]+/u;
+// stretch: a piece that begins after it goes in a new line. A piece's words stay in the line it began in, rewritten
+// there however many lines came under it since (one request heard across a pause is one line).
 
 /** Whether a character is Chinese, Japanese or Korean, a full-width form, or their punctuation. */
 export function wide(c: string | undefined): boolean {
@@ -35,37 +32,40 @@ export function joined(parts: string[]): string {
 }
 
 export class Transcript {
-  private heard = new Map<string, string>();     // each piece's words heard so far, by key
-  private before = new Map<string, string>();    // ...and those of them shown in lines above the last
-  private pieces: { key: string; words: string }[] = [];     // the last line's, while it is the user's
+  private lines: string[][] = [];                // each line's pieces' words, in order
+  private where = new Map<string, { line: number; at: number }>();   // each piece's line and place in it, by key
+  private open = false;                          // whether the conversation's last line is the user's (the stretch)
 
   /** Something other than the user's words came in the conversation: the stretch of talk is over. */
   broken(): void {
-    this.pieces = [];
+    this.open = false;
   }
 
-  /** A piece's words so far (`key` empty: a piece that comes once): the text of the line they go in, and whether that
-   *  is the last line, rewritten, or a new one under it; null when there is nothing new to show. */
-  hear(text: string, key: string): { text: string; last: boolean } | null {
-    const at = key ? this.pieces.findIndex((p) => p.key === key) : -1;
-    if (key) {
-      const said = this.heard.get(key);
-      if (at < 0 && said !== undefined) {
-        this.before.set(key, said);
+  /** A piece's words so far (`key` empty: a piece that comes once): the text of the line they go in, that line (its
+   *  number among the user's lines, from 0) and whether it is new; null when there is nothing new to show. */
+  hear(text: string, key: string): { text: string; line: number; fresh: boolean } | null {
+    const known = key ? this.where.get(key) : undefined;
+    if (known) {
+      const words = this.lines[known.line];
+      if (words[known.at] === text) {
+        return null;
       }
-      this.heard.set(key, text);
+      words[known.at] = text;
+      return { text: joined(words), line: known.line, fresh: false };
     }
-    const earlier = key ? this.before.get(key) ?? "" : "";
-    const words = !earlier || !text.startsWith(earlier) ? text : text.slice(earlier.length).replace(EDGE, "");
-    if (!words) {
+    if (!text) {
       return null;
     }
-    const last = this.pieces.length > 0;
-    if (at >= 0) {
-      this.pieces[at].words = words;
-    } else {
-      this.pieces.push({ key, words });
+    const fresh = !this.open;
+    if (fresh) {
+      this.lines.push([]);
+      this.open = true;
     }
-    return { text: joined(this.pieces.map((p) => p.words)), last };
+    const line = this.lines.length - 1;
+    this.lines[line].push(text);
+    if (key) {
+      this.where.set(key, { line, at: this.lines[line].length - 1 });
+    }
+    return { text: joined(this.lines[line]), line, fresh };
   }
 }

@@ -328,15 +328,15 @@ fn how_the_app_stands_is_kept_as_one_and_given_again() {
 }
 
 #[test]
-fn a_keyed_line_is_rewritten_where_it_is_and_the_users_words_only_in_their_stretch() {
+fn a_keyed_line_is_rewritten_where_it_is_and_the_users_words_too() {
     let mut log = ShowLog::new();
     for m in [line("assistant", "Writing: 4 lines", "p9"), line("user", "and", "u1"), line("user", "and then", "u1"),
               line("assistant", "Wrote 12 lines", "p9"), line("user", "and then blue", "u1"), line("note", "Paused", ""),
               line("user", "and then blue please", "u1"), line("user", "", "u2")] {
         log.take(&m);
     }
-    assert_eq!(kept(&log), values(&[line("assistant", "Wrote 12 lines", "p9"), line("user", "and then blue", "u1"),
-                                    line("note", "Paused", ""), line("user", "and then blue please", "u1")]));
+    assert_eq!(kept(&log), values(&[line("assistant", "Wrote 12 lines", "p9"), line("user", "and then blue please", "u1"),
+                                    line("note", "Paused", "")]));
 }
 
 #[test]
@@ -353,12 +353,13 @@ fn the_oldest_lines_go_first() {
 }
 
 /// The conversation's lines as a page shows them from the messages it is given: the user's words in the last line
-/// while it is theirs (Transcript), another line with an earlier one's key in that one's place, a line with no words
-/// not at all.
+/// while it is theirs, each piece's in the line it began in (Transcript), another line with an earlier one's key in that
+/// one's place, a line with no words not at all.
 fn render(messages: &[Value]) -> Vec<String> {
     let mut t = Transcript::default();
     let mut lines: Vec<String> = Vec::new();
     let mut keyed: HashMap<String, usize> = HashMap::new();
+    let mut said: HashMap<usize, usize> = HashMap::new();       // each of the user's lines' place, by its number
     for m in messages {
         let Some(l) = m.get("chat") else { continue };
         let text = l["text"].as_str().unwrap_or("");
@@ -368,11 +369,12 @@ fn render(messages: &[Value]) -> Vec<String> {
         let who = l["who"].as_str().unwrap_or("note");
         let key = l["key"].as_str().unwrap_or("");
         if who == "user" {
-            let Some((words, last)) = t.hear(text, key) else { continue };
-            if last {
-                *lines.last_mut().unwrap() = format!("user: {words}");
-            } else {
+            let Some((words, line, fresh)) = t.hear(text, key) else { continue };
+            if fresh {
+                said.insert(line, lines.len());
                 lines.push(format!("user: {words}"));
+            } else {
+                lines[said[&line]] = format!("user: {words}");
             }
         } else if let Some(&i) = keyed.get(key).filter(|_| !key.is_empty()) {
             lines[i] = format!("{who}: {text}");

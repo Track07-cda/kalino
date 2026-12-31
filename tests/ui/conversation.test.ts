@@ -31,14 +31,14 @@ describe("the conversation", () => {
     expect(shown(c)).toEqual([`user | ${user.text} and then the notes`]);
   });
 
-  it("ends the stretch when the assistant or a note comes between", () => {
+  it("ends the stretch when the assistant or a note comes between, a piece heard further staying in its line", () => {
     const c = new Conversation();
     c.add(user);
     c.add(reply);
     c.add({ ...user, text: `${user.text}, now`, key: user.key });        // the same piece, heard further
     c.add(note);
     c.add({ who: "user", text: "thanks", key: "u2" });
-    expect(shown(c)).toEqual([`user | ${user.text}`, `assistant | ${reply.text} | ${reply.detail}`, "user | now",
+    expect(shown(c)).toEqual([`user | ${user.text}, now`, `assistant | ${reply.text} | ${reply.detail}`,
                               `note | ${note.text} | ${note.tone}`, "user | thanks"]);
   });
 
