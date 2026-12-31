@@ -100,6 +100,16 @@ describe("the window", () => {
     expect(text(".bubbled .words")).toEqual(["open the calculator", "I opened the calculator.", "thanks"]);
   });
 
+  it("marks a step that did not work in its bubble, where it is", () => {
+    const step = { who: "assistant", text: "Switch to Files", key: "s1" } as const;
+    show({ chat: step });
+    show({ chat: { who: "user", text: "and the PDF", key: "u2" } });
+    expect(all(".bubbled .bubble").map((e) => e.querySelectorAll("svg").length)).toEqual([0, 0]);
+    show({ chat: { ...step, tone: "error" } });
+    expect(text(".bubbled .words")).toEqual(["Switch to Files", "and the PDF"]);
+    expect(all(".bubbled .bubble").map((e) => e.querySelectorAll("svg").length)).toEqual([1, 0]);   // its tone's icon
+  });
+
   it("says how the run stands under the title, and nothing while it rests", () => {
     show(sample("show-state-acting"));
     expect(text("header .status")).toEqual(["Acting"]);

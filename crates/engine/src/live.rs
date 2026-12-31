@@ -739,6 +739,8 @@ struct Acts {
     said: String,
     count: usize,
     serial: u64,
+    shown: (String, String),                   // the line as it was last sent: its words, and what is under them
+    action: String,                            // the action it shows last
 }
 
 impl Shared {
@@ -940,8 +942,8 @@ impl Shared {
 
     /// An action, in the conversation as the assistant's step: one after another of the same kind (a drawing's clicks)
     /// are one line, rewritten with how many there are and the label of the last under it, until another line of the
-    /// conversation comes between.
-    fn act(&self, said: &str, label: &str) {
+    /// conversation comes between, or one of them did not work (missed).
+    fn act(&self, said: &str, label: &str, action: &str) {
         let (text, key, detail) = {
             let mut a = lock(&self.acts);
             let goes_on = a.count > 0 && a.said == said && *lock(&self.chatted) == a.key;
@@ -952,9 +954,25 @@ impl Shared {
             }
             a.count += 1;
             let text = if a.count == 1 { said.to_string() } else { format!("{said} ×{}", a.count) };
-            (text, a.key.clone(), if label == said { String::new() } else { label.to_string() })
+            let detail = if label == said { String::new() } else { label.to_string() };
+            (a.shown, a.action) = ((text.clone(), detail.clone()), action.to_string());
+            (text, a.key.clone(), detail)
         };
         self.chat("assistant", &text, &key, &detail, "");
+    }
+
+    /// An action that did not work: its step's line, where it is the last one there, marked so; the next step a line
+    /// of its own.
+    fn missed(&self, action: &str) {
+        let (text, key, detail) = {
+            let mut a = lock(&self.acts);
+            if a.action != action || a.count == 0 {
+                return;
+            }
+            a.count = 0;
+            (a.shown.0.clone(), a.key.clone(), a.shown.1.clone())
+        };
+        self.chat("assistant", &text, &key, &detail, "error");
     }
 
     /// The user's words, typed, wherever they are shown.
@@ -1596,6 +1614,9 @@ impl Shared {
         let returning = lock(&self.core).returning.clone();
         if (status == "done" || status == "failed") && a.kind != "wait" && a.action_id != returning {
             self.view.step(&lx::did_line(&a.kind, &a.target, &a.args, &a.label), status == "done");
+            if status == "failed" {
+                self.missed(&a.action_id);
+            }
         }
         if let Some(look) = &look {
             *lock(&self.screen) = Some(look.screen.clone());
@@ -3319,7 +3340,7 @@ impl Live {
                            a.kind == "wait", &[("args", Value::Object(a.args.clone()))]);
                 let said = lx::caption(&a.kind, &a.target, &a.args, "");
                 if !returning && !lx::only_a_look(&a.kind, &a.args) {
-                    self.s.act(&said, &a.label);
+                    self.s.act(&said, &a.label, &a.action_id);
                 }
                 self.show_standing();                  // before the step runs: while it does, the view keeps still
                 let (on, after, more, next) = {

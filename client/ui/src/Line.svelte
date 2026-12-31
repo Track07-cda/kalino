@@ -1,7 +1,8 @@
 <!-- A line of the conversation. The user's words in a pale teal bubble on the right by the user's avatar; the
-     assistant's in a pale grey one on the left by its own, the model's words under them in small grey print; dark words
-     in both, each bubble's tail pointing at its avatar. A note reads as a chat's system line: small grey words in the
-     middle, after its tone's icon when it has a tone. -->
+     assistant's in a pale grey one on the left by its own, the model's words under them in small grey print, after its
+     tone's icon when it has one (a step that did not work); dark words in both, each bubble's tail pointing at its
+     avatar. A note reads as a chat's system line: small grey words in the middle, after its tone's icon when it has a
+     tone. -->
 <script lang="ts">
   import type { Row } from "./conversation";
   import { TONES } from "./look";
@@ -16,7 +17,12 @@
   <div class={["bubbled", { user: row.who === "user" }]}>
     <Avatar user={row.who === "user"}/>
     <div class="bubble">
-      <div class="words">{row.text}</div>
+      <div class="said">
+        {#if row.tone}
+          <span class="icon"><Icon name={tone.icon} size={13} color={tone.color}/></span>
+        {/if}
+        <div class="words">{row.text}</div>
+      </div>
       {#if row.detail}
         <div class="detail">{row.detail}</div>
       {/if}
@@ -79,7 +85,13 @@
     border-right: 0;
     border-left: var(--tail) solid var(--bubble-fill);
   }
+  .said {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
   .bubble .words {
+    min-width: 0;
     font-size: 14px;
     line-height: 1.45;
   }
@@ -104,6 +116,9 @@
   .icon {
     flex: none;
     padding-top: 2px;                   /* level with the first line's middle */
+  }
+  .said .icon {
+    padding-top: 3px;
   }
   .note .words {
     font-size: 12px;
