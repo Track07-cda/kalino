@@ -374,7 +374,13 @@ fn insert(
     paste: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<()>,
 ) -> Result<()> {
     check()?;
-    let mut field = checked_field(bus, window, target)?;
+    let Some(found) = bus.field(true) else {
+        // the field with the keys cannot be told apart (a hidden tab's looks the same) and nothing is written yet:
+        // the keyboard pastes it where the focus is
+        return if target.is_none() { paste(&check) } else { Err(changed()) };
+    };
+    check_target(window, target, &found.window, &found.node)?;
+    let mut field = found;
     let verify = || {
         if bus.field(false).as_ref() != Some(&field) {
             return Err(changed());
@@ -705,6 +711,21 @@ mod tests {
             });
             assert_eq!(result.is_ok(), keep);
             assert_eq!(pasted.get(), i32::from(keep));
+            assert!(bus.writes.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_focus_that_cannot_be_told_pastes_before_any_write_unless_a_field_was_named() {
+        for named in [false, true] {
+            let bus = Mock::new([None]);                     // two focused fields alike, as in two tabs
+            let pasted = Cell::new(false);
+            let target = named.then(|| field().node);
+            let result = insert(&bus, "", target.as_ref(), "汉", false, || Ok(()), |_| {
+                pasted.set(true);
+                Ok(())
+            });
+            assert_eq!((result.is_ok(), pasted.get()), (!named, !named));
             assert!(bus.writes.borrow().is_empty());
         }
     }
