@@ -139,7 +139,25 @@ pub fn is_resume(text: &str) -> bool {
 
 /// How the overlay names bringing an app forward.
 pub fn switch_label(app: &str) -> String {
-    tr("Switch to {app}", &[("app", &lang::called(app, ""))])
+    tr("Switch to {app}", &[("app", &lang::called(&app_name(app), ""))])
+}
+
+/// An app as people call it: one named by its id (org.gnome.Nautilus, nautilus.desktop,
+/// Microsoft.WindowsCalculator_8wekyb3d8bbwe!App) by the last part of it.
+fn app_name(app: &str) -> String {
+    let id = app.trim().trim_end_matches(".desktop");
+    if id.contains(char::is_whitespace) || !id.contains('.') {
+        return id.to_string();
+    }
+    let last = id.rsplit('.').next().unwrap_or(id);
+    last.split(['_', '!']).next().unwrap_or(last).to_string()
+}
+
+/// Whether an action only has Kalino look at the screen again (a wait of no time, for nothing): nothing the user
+/// sees done, so nothing to tell them.
+pub fn only_a_look(kind: &str, a: &Json) -> bool {
+    kind == "wait" && arg_or_nothing(a, UNTIL).trim().is_empty()
+        && a.get("seconds").map_or(Some(0.0), float_of).unwrap_or(0.0) <= 0.0
 }
 
 /// What the user hears once the model is changed (the next request goes to it).
@@ -202,9 +220,9 @@ pub fn started_again_line() -> String {
 }
 
 /// The step of a reply none of whose calls could run (a click with no name, a call that cannot be read): it goes back
-/// to the model, told why, with the next picture.
+/// to the model, told why, with the next picture; said as what the user sees it do.
 pub fn sent_back_line() -> String {
-    tr("Send the reply back to the model", &[])
+    tr("Look at the screen again", &[])
 }
 
 /// The lines of a text as Python's str.splitlines cuts it: at a new line, a carriage return or both, and at the
@@ -499,9 +517,14 @@ fn float_of(v: &Value) -> Option<f64> {
 
 /// A step in a few words, for the overlay and captions when the model gave none of its own. Each drag is one word:
 /// the mouse held and moved (its button pressed, then released) or a drag step, with the move to where it starts; drags
-/// in a row are said once, with how many (a drawing's strokes: "Drag 4 times", not every move of the mouse).
+/// in a row are said once, with how many (a drawing's strokes: "Drag 4 times", not every move of the mouse). A wait for
+/// the screen alone among other steps goes unsaid: they say what the user sees done.
 pub fn step_words(kind: &str, args: &Json) -> String {
-    let parts = step_parts(kind, args);
+    let mut parts = step_parts(kind, args);
+    let plain_wait = |(k, a): &(String, Json)| k == "wait" && arg_or_nothing(a, UNTIL).trim().is_empty();
+    if parts.iter().any(|p| !plain_wait(p)) {
+        parts.retain(|p| !plain_wait(p));
+    }
     let kinds: Vec<&str> = parts.iter().map(|(k, _)| k.as_str()).collect();
     // where a drag that starts at `at` ends, where one does
     let held = |at: usize| match kinds[at] {

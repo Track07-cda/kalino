@@ -3318,7 +3318,7 @@ impl Live {
                 self.s.log(Who::CORE, &format!("dispatch {} {} {}", a.action_id, a.kind, kalino_base::py::repr_str(&a.label)),
                            a.kind == "wait", &[("args", Value::Object(a.args.clone()))]);
                 let said = lx::caption(&a.kind, &a.target, &a.args, "");
-                if !returning {
+                if !returning && !lx::only_a_look(&a.kind, &a.args) {
                     self.s.act(&said, &a.label);
                 }
                 self.show_standing();                  // before the step runs: while it does, the view keeps still
