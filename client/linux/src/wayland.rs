@@ -308,15 +308,15 @@ impl Wayland {
         };
         for (part, before_unicode) in typing_steps(text) {
             match part {
-                Typed::Key(k) => {
-                    let tap = || self.tap(s, symbol(k)?);
-                    target = if before_unicode {
-                        Some(self.access.navigate_before_unicode(&a.window, target.as_ref(), tap)?)
-                    } else {
-                        tap()?;
-                        None
-                    };
+                Typed::Key("tab") if before_unicode => {
+                    let from = self.access.before_tab(&a.window, target.as_ref())?;
+                    self.tap(s, key::Tab)?;
+                    target = Some(self.access.after_tab(from)?);
                 }
+                Typed::Key("return") if before_unicode => {
+                    target = Some(self.access.return_before_unicode(&a.window, target.as_ref(), || self.tap(s, key::Return))?);
+                }
+                Typed::Key(k) => self.tap(s, symbol(k)?)?,
                 Typed::Text(t) if keyed(&t) => {
                     if let (true, Some(node)) = (before_unicode, &target) {
                         self.access.confirm_focus(node)?;

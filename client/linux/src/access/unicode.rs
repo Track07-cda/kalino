@@ -28,6 +28,13 @@ enum Toolkit {
     Other,
 }
 
+// A Tab can pass through a checkbox or a button. Identifying focus does not authorize a write.
+#[derive(Clone)]
+pub(crate) struct Focus {
+    window: Node,
+    node: Node,
+}
+
 #[derive(Clone, PartialEq)]
 struct Field {
     window: Node,
@@ -196,6 +203,14 @@ impl Editor for Dbus<'_> {
 }
 
 impl Dbus<'_> {
+    fn keyboard_focus(&self, until: Instant) -> Option<Focus> {
+        let (_, window) = self.active_window(until)?;
+        let (node, _) = self.focused(&window, until, false)?;
+        (real(&node) && node.0 == window.0 && self.states(&node).ok()? & (REQUIRED | STALE | DEFUNCT) == REQUIRED
+            && self.states(&window).ok()? & (ACTIVE_WINDOW | STALE | DEFUNCT) == ACTIVE_WINDOW
+            && Instant::now() < until).then_some(Focus { window, node })
+    }
+
     fn toolkit(&self, app: &Node) -> Option<Toolkit> {
         let application = self.on(app, "org.a11y.atspi.Application").ok()?;
         let name: String = application.get_property("ToolkitName").ok()?;
@@ -221,19 +236,28 @@ impl Access {
         let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
         let bus = Dbus(&conn, WINDOW);
         let until = Instant::now() + TIMEOUT * 3;
-        wait_for_focus(target, until, || {
-            let (_, window) = bus.active_window(until)?;
-            let (node, _) = bus.focused(&window, until, false)?;
-            (node.0 == window.0 && bus.states(&node).ok()? & (REQUIRED | STALE | DEFUNCT) == REQUIRED
-                && bus.states(&window).ok()? & (ACTIVE_WINDOW | STALE | DEFUNCT) == ACTIVE_WINDOW).then_some(node)
-        })
+        wait_for_focus(target, until, || Some(bus.keyboard_focus(until)?.node))
     }
 
-    pub(crate) fn navigate_before_unicode(
+    pub(crate) fn before_tab(&self, window: &str, target: Option<&Node>) -> Result<Focus> {
+        let focus = self.with_bus(|bus| Some(bus.keyboard_focus(Instant::now() + TIMEOUT * 3)))
+            .flatten().ok_or_else(changed)?;
+        check_target(window, target, &focus.window, &focus.node)?;
+        Ok(focus)
+    }
+
+    pub(crate) fn after_tab(&self, from: Focus) -> Result<Node> {
+        let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
+        let bus = Dbus(&conn, WINDOW);
+        let until = Instant::now() + TIMEOUT * 3;
+        tab_destination(from, until, || bus.keyboard_focus(until))
+    }
+
+    pub(crate) fn return_before_unicode(
         &self, window: &str, target: Option<&Node>, tap: impl FnOnce() -> Result<()>,
     ) -> Result<Node> {
         let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
-        navigate(&Dbus(&conn, WINDOW), window, target, tap)
+        line_break(&Dbus(&conn, WINDOW), window, target, tap)
     }
 
     pub(crate) fn insert_unicode(
@@ -257,18 +281,36 @@ fn wait_for_focus(target: &Node, until: Instant, mut focused: impl FnMut() -> Op
     Err(changed())
 }
 
-fn checked_field(bus: &impl Editor, window: &str, target: Option<&Node>) -> Result<Field> {
-    let field = bus.field(true).ok_or_else(changed)?;
-    if (!window.is_empty() && window != format!("{}{}", field.window.0, field.window.1))
-        || target.is_some_and(|n| n != &field.node) {
+fn check_target(window: &str, target: Option<&Node>, top: &Node, node: &Node) -> Result<()> {
+    if (!window.is_empty() && window != format!("{}{}", top.0, top.1)) || target.is_some_and(|n| n != node) {
         return Err(changed());
     }
+    Ok(())
+}
+
+fn checked_field(bus: &impl Editor, window: &str, target: Option<&Node>) -> Result<Field> {
+    let field = bus.field(true).ok_or_else(changed)?;
+    check_target(window, target, &field.window, &field.node)?;
     Ok(field)
 }
 
-// The portal can acknowledge Tab or Return before the application has handled it. Do not insert the next
-// run into the old field while it is still waiting to pass focus to the new one.
-fn navigate(bus: &impl Editor, window: &str, target: Option<&Node>, tap: impl FnOnce() -> Result<()>) -> Result<Node> {
+fn tab_destination(from: Focus, until: Instant, mut focused: impl FnMut() -> Option<Focus>) -> Result<Node> {
+    while Instant::now() < until {
+        if let Some(now) = focused() {
+            if now.window != from.window {
+                break;
+            }
+            if now.node != from.node {
+                return Ok(now.node);
+            }
+        }
+        sleep(Duration::from_millis(10));
+    }
+    Err(Error::Unable(UNCONFIRMED.into()))
+}
+
+// Return can leave focus in a multiline editor. Wait for the line break there or a new field.
+fn line_break(bus: &impl Editor, window: &str, target: Option<&Node>, tap: impl FnOnce() -> Result<()>) -> Result<Node> {
     let before = checked_field(bus, window, target)?;
     tap()?;
     let deadline = Instant::now() + TIMEOUT * 3;
@@ -465,9 +507,19 @@ mod tests {
             let mut taps = 0;
             for (part, before_unicode) in typing_steps(text) {
                 match part {
-                    Typed::Key(_) => {
+                    Typed::Key(k) => {
                         assert!(before_unicode);
-                        target = Some(navigate(&bus, "", target.as_ref(), || { taps += 1; Ok(()) }).unwrap());
+                        target = Some(if k == "tab" {
+                            // Intermediate controls need only an identity. No Text or EditableText probes.
+                            let focused = || bus.readings.borrow_mut().pop_front().unwrap()
+                                .map(|f| Focus { window: f.window, node: f.node });
+                            let from = focused().unwrap();
+                            check_target("", target.as_ref(), &from.window, &from.node).unwrap();
+                            tab_destination(from, Instant::now() + TIMEOUT * 3, focused).unwrap()
+                        } else {
+                            line_break(&bus, "", target.as_ref(), || Ok(())).unwrap()
+                        });
+                        taps += 1;
                     }
                     Typed::Text(t) => {
                         assert_eq!(target.as_ref(), Some(&c.node));
@@ -483,19 +535,31 @@ mod tests {
     }
 
     #[test]
+    fn tab_can_cross_a_checkbox_but_cannot_authorize_a_write_there_or_in_another_window() {
+        let focus = |path: &str| Focus { window: field().window, node: (":1.3".into(), path.try_into().unwrap()) };
+        let next = |from, to: Focus| tab_destination(from, Instant::now() + TIMEOUT, || Some(to.clone()));
+        let checkbox = next(focus("/name"), focus("/checkbox")).unwrap();
+        let bus = Mock::new([None]);
+        assert!(insert(&bus, "", Some(&checkbox), "汉", false, || Ok(()), |_| panic!("paste")).is_err());
+        let destination = next(focus("/checkbox"), focus("/input")).unwrap();
+        assert_eq!(destination, field().node);
+        assert!(next(focus("/input"), Focus { window: focus("/other").node, ..focus("/name") }).is_err());
+    }
+
+    #[test]
     fn navigation_waits_for_the_next_field_or_multiline_growth() {
         let mut next = field();
         next.node.1 = "/next".try_into().unwrap();
         let bus = Mock::new([Some(field()), Some(field()), None, Some(next.clone())]);
-        assert_eq!(navigate(&bus, "", None, || Ok(())).unwrap(), next.node);
+        assert_eq!(line_break(&bus, "", None, || Ok(())).unwrap(), next.node);
         let before = Field { multiline: true, ..field() };
         let after = Field { position: Some((3, 6)), ..before.clone() };
         let bus = Mock::new([Some(before), Some(after)]);
-        assert_eq!(navigate(&bus, "", None, || Ok(())).unwrap(), field().node);
+        assert_eq!(line_break(&bus, "", None, || Ok(())).unwrap(), field().node);
         let mut other = field();
         other.window.1 = "/other_window".try_into().unwrap();
         let bus = Mock::new([Some(field()), Some(other)]);
-        assert!(navigate(&bus, "", None, || Ok(())).is_err());
+        assert!(line_break(&bus, "", None, || Ok(())).is_err());
     }
 
     #[test]
@@ -542,7 +606,7 @@ mod tests {
         ]);
         let mut pasted = String::new();
         insert(&bus, "", None, "第一行", true, || Ok(()), |_| { pasted.push_str("第一行"); Ok(()) }).unwrap();
-        let next = navigate(&bus, "", None, || { pasted.push('\n'); Ok(()) }).unwrap();
+        let next = line_break(&bus, "", None, || { pasted.push('\n'); Ok(()) }).unwrap();
         insert(&bus, "", Some(&next), "第二行", false, || Ok(()), |_| { pasted.push_str("第二行"); Ok(()) }).unwrap();
         assert_eq!(pasted, "第一行\n第二行");
         assert!(bus.writes.borrow().is_empty());
