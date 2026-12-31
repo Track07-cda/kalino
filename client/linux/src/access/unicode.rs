@@ -34,8 +34,8 @@ struct Field {
     node: Node,
     collection: bool, // pin the discovery method as well as the node
     multiline: bool,
-    toolkit: Toolkit,
-    position: Option<(i32, i32)>, // caret and character count, absent only when EditableText is missing
+    direct: Option<Toolkit>, // None only when the field reports no EditableText
+    position: Option<(i32, i32)>, // Text can report the caret and count even without EditableText
 }
 
 fn writable(state: u64, role: &str) -> bool {
@@ -167,12 +167,14 @@ impl Editor for Dbus<'_> {
         }
         let interfaces = self.interfaces(&node).ok()?;
         let mut field = Field {
-            window, node, collection, multiline: state & MULTI_LINE != 0, toolkit: Toolkit::Other, position: None,
+            window, node, collection, multiline: state & MULTI_LINE != 0, direct: None, position: None,
         };
         if interfaces.iter().any(|s| s == EDITABLE_TEXT) {
-            field.toolkit = self.toolkit(&app)?;
+            field.direct = Some(self.toolkit(&app)?);
             field.position = Some(self.position(&field.node)?);
-        } else if !interfaces.iter().any(|s| s == TEXT || s == ACC) {
+        } else if interfaces.iter().any(|s| s == TEXT) {
+            field.position = self.position(&field.node);
+        } else if !interfaces.iter().any(|s| s == ACC) {
             return None;
         }
         // Focus can move while a toolkit is answering the property requests.
@@ -235,12 +237,12 @@ impl Access {
     }
 
     pub(crate) fn insert_unicode(
-        &self, window: &str, target: Option<&Node>, text: &str, check: impl Fn() -> Result<()>,
+        &self, window: &str, target: Option<&Node>, text: &str, more: bool, check: impl Fn() -> Result<()>,
         paste: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         // Pin this connection but release the Access mutex. Paste itself asks Access about terminals.
         let conn = self.with_bus(|bus| Some(bus.0.clone())).ok_or_else(changed)?;
-        insert(&Dbus(&conn, WINDOW), window, target, text, check, paste)
+        insert(&Dbus(&conn, WINDOW), window, target, text, more, check, paste)
     }
 }
 
@@ -289,7 +291,7 @@ fn navigate(bus: &impl Editor, window: &str, target: Option<&Node>, tap: impl Fn
 }
 
 fn insert(
-    bus: &impl Editor, window: &str, target: Option<&Node>, text: &str, check: impl Fn() -> Result<()>,
+    bus: &impl Editor, window: &str, target: Option<&Node>, text: &str, more: bool, check: impl Fn() -> Result<()>,
     paste: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<()>,
 ) -> Result<()> {
     check()?;
@@ -300,37 +302,53 @@ fn insert(
         }
         check()
     };
-    let Some((caret, count)) = field.position else {
-        verify()?;
-        return paste(&verify);
+    let unconfirmed = || Error::Unable(UNCONFIRMED.into());
+    // Observe the first change without reading the text or repeating the write.
+    let changed_field = || {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            check().map_err(|_| unconfirmed())?;
+            let current = bus.field(false).ok_or_else(unconfirmed)?;
+            if current != field || Instant::now() >= deadline {
+                return Ok(current);
+            }
+            sleep(Duration::from_millis(10));
+        }
     };
+    let Some(toolkit) = field.direct else {
+        verify()?;
+        paste(&verify)?;
+        // A clipboard transfer can precede the edit. Its growth must not acknowledge a later Return.
+        if more && field.multiline && field.position.is_some() {
+            let current = changed_field()?;
+            if !matches!((field.position, current.position), (Some((_, a)), Some((_, b))) if b > a) {
+                return Err(unconfirmed());
+            }
+            field.position = current.position;
+            if field != current {
+                return Err(unconfirmed());
+            }
+        }
+        return Ok(());
+    };
+    let (caret, count) = field.position.ok_or_else(changed)?;
     // AT-SPI takes a UTF-8 byte length. Qt's bridge resizes a QString, in UTF-16 code units.
-    let qt = field.toolkit == Toolkit::Qt;
+    let qt = toolkit == Toolkit::Qt;
     let length = if qt { text.encode_utf16().count() } else { text.len() };
     let length = i32::try_from(length).map_err(|_| changed())?;
     let added = if qt { length } else { i32::try_from(text.chars().count()).map_err(|_| changed())? };
     let after = count.checked_add(added).ok_or_else(changed)?;
     let end = caret + added;
     verify()?;
-    let unconfirmed = || Error::Unable(UNCONFIRMED.into());
     if !bus.insert(&field.node, caret, text, length) {
         return Err(unconfirmed());
     }
-    // Only poll unchanged metadata. Never follow focus, append a second time or read the field's text.
-    let deadline = Instant::now() + TIMEOUT;
-    let current = loop {
-        check().map_err(|_| unconfirmed())?;
-        let current = bus.field(false).ok_or_else(unconfirmed)?;
-        if current != field || Instant::now() >= deadline {
-            break current;
-        }
-        sleep(Duration::from_millis(10));
-    };
+    let current = changed_field()?;
     field.position = Some((end, after));
     if current != field {
         // GTK 4 can leave the caret at the start of the insertion. Qt can put it at the end of the field.
         // Correct just these cases, after confirming the exact growth and the same, unselected field.
-        let left = match field.toolkit {
+        let left = match toolkit {
             Toolkit::Gtk4 => caret,
             Toolkit::Qt => after,
             Toolkit::Other => return Err(unconfirmed()),
@@ -356,7 +374,7 @@ mod tests {
     fn field() -> Field {
         let node = |path: &str| (":1.3".into(), path.to_string().try_into().unwrap());
         Field { window: node("/window"), node: node("/input"), collection: true, multiline: false,
-                toolkit: Toolkit::Other, position: Some((2, 5)) }
+                direct: Some(Toolkit::Other), position: Some((2, 5)) }
     }
 
     // Supply successive snapshots independently of the write's reply. A bridge can report failure after
@@ -375,7 +393,7 @@ mod tests {
         }
 
         fn type_text(&self) -> Result<()> {
-            insert(self, ":1.3/window", Some(&field().node), "中文🙂", || Ok(()), |_| panic!("unexpected paste"))
+            insert(self, ":1.3/window", Some(&field().node), "中文🙂", false, || Ok(()), |_| panic!("unexpected paste"))
         }
     }
 
@@ -421,7 +439,7 @@ mod tests {
         assert_eq!(focus.len(), 0);
         // The window is unchanged, but focus moved again between the two actions.
         let bus = Mock::new([Some(old)]);
-        assert!(insert(&bus, "", Some(&target), "汉", || Ok(()), |_| panic!("unexpected paste")).is_err());
+        assert!(insert(&bus, "", Some(&target), "汉", false, || Ok(()), |_| panic!("unexpected paste")).is_err());
         assert!(bus.writes.borrow().is_empty());
         assert!(matches!(wait_for_focus(&target, Instant::now(), || None), Err(Error::Unable(_))));
     }
@@ -453,7 +471,7 @@ mod tests {
                     }
                     Typed::Text(t) => {
                         assert_eq!(target.as_ref(), Some(&c.node));
-                        insert(&bus, "", target.as_ref(), &t, || Ok(()), |_| panic!("unexpected paste")).unwrap();
+                        insert(&bus, "", target.as_ref(), &t, false, || Ok(()), |_| panic!("unexpected paste")).unwrap();
                     }
                 }
             }
@@ -487,7 +505,7 @@ mod tests {
             (Toolkit::Gtk4, 10, 5, 8, 2),
             (Toolkit::Qt, 4, 6, 9, 9),
         ] {
-            let before = Field { toolkit, ..field() };
+            let before = Field { direct: Some(toolkit), ..field() };
             let written = Field { position: Some((reported, size)), ..before.clone() };
             let after = Field { position: Some((offset, size)), ..before.clone() };
             let bus = Mock::new([Some(before.clone()), Some(before), Some(written), Some(after)]);
@@ -509,19 +527,43 @@ mod tests {
         }
         for (window, target) in [(":1.4/window", None), ("", Some(&other.node))] {
             let bus = Mock::new([Some(field())]);
-            assert!(insert(&bus, window, target, "汉", || Ok(()), |_| panic!("unexpected paste")).is_err());
+            assert!(insert(&bus, window, target, "汉", false, || Ok(()), |_| panic!("unexpected paste")).is_err());
             assert!(bus.writes.borrow().is_empty());
         }
     }
 
     #[test]
+    fn multiline_paste_waits_for_the_paste_and_return_separately() {
+        let at = |n| Some(Field { multiline: true, direct: None, position: Some((2 + n, 5 + n)), ..field() });
+        let bus = Mock::new([
+            at(0), at(0), at(0), at(3), // the clipboard transfer precedes the first edit
+            at(3), at(3), at(4),        // Return takes effect in the same Text-only control
+            at(4), at(4),
+        ]);
+        let mut pasted = String::new();
+        insert(&bus, "", None, "第一行", true, || Ok(()), |_| { pasted.push_str("第一行"); Ok(()) }).unwrap();
+        let next = navigate(&bus, "", None, || { pasted.push('\n'); Ok(()) }).unwrap();
+        insert(&bus, "", Some(&next), "第二行", false, || Ok(()), |_| { pasted.push_str("第二行"); Ok(()) }).unwrap();
+        assert_eq!(pasted, "第一行\n第二行");
+        assert!(bus.writes.borrow().is_empty());
+        assert!(bus.readings.borrow().is_empty());
+    }
+
+    #[test]
+    fn missing_position_does_not_authorize_a_paste_on_an_editable_field() {
+        let bus = Mock::new([Some(Field { position: None, ..field() })]);
+        assert!(bus.type_text().is_err());
+        assert!(bus.writes.borrow().is_empty());
+    }
+
+    #[test]
     fn only_an_unsupported_field_can_paste_and_it_must_stay_focused() {
         for keep in [true, false] {
-            let unsupported = Field { position: None, ..field() };
+            let unsupported = Field { direct: None, position: None, ..field() };
             let bus = Mock::new([Some(unsupported.clone()), Some(unsupported.clone()), Some(unsupported.clone()),
                                  keep.then_some(unsupported)]);
             let pasted = Cell::new(0);
-            let result = insert(&bus, "", None, "汉", || Ok(()), |verify| {
+            let result = insert(&bus, "", None, "汉", false, || Ok(()), |verify| {
                 verify()?;
                 verify()?;
                 pasted.set(pasted.get() + 1);

@@ -327,7 +327,8 @@ impl Wayland {
                     }
                 }
                 Typed::Text(t) => {
-                    self.access.insert_unicode(&a.window, target.as_ref(), &t, check, |verify| self.paste(s, &t, verify))?;
+                    self.access.insert_unicode(&a.window, target.as_ref(), &t, before_unicode, check,
+                        |verify| self.paste(s, &t, verify))?;
                 }
             }
         }
