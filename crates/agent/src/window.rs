@@ -181,6 +181,15 @@ pub fn ico() -> Vec<u8> {
     out
 }
 
+/// The side of the icon file beside the Linux agent, in pixels.
+pub const PNG_SIZE: u32 = 256;
+
+/// The window's icon as a PNG file, PNG_SIZE pixels square: what the Linux desktop entry shows (client/linux/
+/// kalino-mark.png is this, and goes beside the agent; packaging/install.sh).
+pub fn png() -> Vec<u8> {
+    kalino_wire::picture::png_rgba(PNG_SIZE, PNG_SIZE, &icon_at(PNG_SIZE)).expect("the icon as PNG")
+}
+
 /// Where the window of a layout first opens on a screen's free area (x, y, w, h, from its top left): the panel at its
 /// right, seven tenths of it high, a tenth down; the large window in its middle, 820 by 720 at most. As the Mac's.
 pub fn placed(layout: Layout, (x, y, w, h): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {

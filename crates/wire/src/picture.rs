@@ -67,3 +67,17 @@ pub fn png(f: &Frame) -> Result<Vec<u8>, String> {
     }
     Ok(out)
 }
+
+/// PNG as RGBA, `width` by `height`, written small: a picture that is kept, such as an icon.
+pub fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut out, width, height);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_compression(png::Compression::High);
+        let mut w = e.write_header().map_err(|e| format!("PNG: {e}"))?;
+        w.write_image_data(rgba).map_err(|e| format!("PNG: {e}"))?;
+    }
+    Ok(out)
+}

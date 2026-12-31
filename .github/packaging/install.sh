@@ -152,7 +152,7 @@ app_entry() {
         say "Type=Application"
         say "Name=Kalino"
         say "Exec=\"$1/kalino-agent\" --app"
-        say "Icon=$1/kalino-mark.svg"
+        say "Icon=$1/kalino-mark.png"
         say "Terminal=false"
         say "Categories=Utility;"
     } > "$ENTRIES/kalino.desktop.new" && mv -f "$ENTRIES/kalino.desktop.new" "$ENTRIES/kalino.desktop"

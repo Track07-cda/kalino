@@ -72,6 +72,22 @@ fn the_setup_carries_the_page_and_the_icon() {
                (Some(true), Some(false)));
 }
 
+/// The Linux agent's icon file (client/linux/kalino-mark.png, which its desktop entry shows) is the window's icon as
+/// png() makes it; KALINO_WRITE_ICON=1 writes it anew there after the mark has changed.
+#[test]
+fn the_desktop_entrys_icon_is_the_windows_own() {
+    let made = png();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client/linux/kalino-mark.png");
+    if std::env::var_os("KALINO_WRITE_ICON").is_some() {
+        std::fs::write(&file, &made).unwrap();
+    }
+    assert_eq!(&made[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!((&made[12..16], &made[16..24]), (&b"IHDR"[..], &[0, 0, 1, 0, 0, 0, 1, 0][..]), "256 pixels square");
+    assert_eq!(made[25], 6, "with its alpha (RGBA)");
+    assert!(std::fs::read(&file).is_ok_and(|kept| kept == made),
+            "client/linux/kalino-mark.png is not the window's icon: KALINO_WRITE_ICON=1 cargo test -p kalino-agent-core");
+}
+
 /// The Windows agent's icon file (client/win/kalino-mark.ico, which the Start menu's Kalino shows) is the window's icon
 /// as ico() makes it; KALINO_WRITE_ICON=1 writes it anew there after the mark has changed.
 #[test]
