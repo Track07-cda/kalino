@@ -1,6 +1,7 @@
 # Kalino on Windows in one line, its compiled programs, with no administrator:
 #     powershell -ExecutionPolicy ByPass -c "irm <this file's raw address> | iex"
-# It finds the newest Windows package in the release's SHA256SUMS, downloads it, checks it against its SHA-256, unpacks
+# It finds the newest Windows package in the release's SHA256SUMS (its tar.xz, which Windows' own tar unpacks, or its zip
+# where that tar has no xz), downloads it, checks it against its SHA-256, unpacks
 # it into the versions folder, %LOCALAPPDATA%\Kalino\versions\<version>\ by default, and puts that version's folder
 # on the user's PATH in place of an earlier version's. Run it again to update, or to mend an install that lost a file.
 # Once the new version is in place, the versions an installer put there before go, each the files its record lists:
@@ -49,21 +50,33 @@ function Get-ReleaseFile([string]$From, [string]$Name, [string]$Work) {
     $out
 }
 
-# The newest package for the platform in a release's SHA256SUMS: its SHA-256, its name and its version. A version is
-# numbers parted by dots (crates/kalino/src/update.rs, numbers): a package named otherwise is none of this system's. The
-# lines go by their names, where 0.10.0 comes before 0.9.0, so they are put in the order of their versions: every part
-# written as twenty digits and the parts one lacks zeros, as install.sh orders them (1.2 = 1.2.0, 1.9 < 1.10).
+# The newest package for the platform in a release's SHA256SUMS, its tar.xz where this tar reads xz, else its zip:
+# its SHA-256, its name and its version. A version is numbers parted by dots
+# (crates/kalino/src/update.rs, numbers): a package named otherwise is none of this system's. The lines go by their
+# names, where 0.10.0 comes before 0.9.0, so they are put in the order of their versions: every part written as twenty
+# digits and the parts one lacks zeros, as install.sh orders them (1.2 = 1.2.0, 1.9 < 1.10).
 function Find-Package([string]$Sums, [string]$Platform) {
-    $pattern = "^([0-9a-f]{64})  (kalino-([0-9]+(\.[0-9]+)*)-$Platform\.zip)$"
+    $forms = if ($XzTar) { 'tar\.xz|zip' } else { 'zip' }
+    $pattern = "^([0-9a-f]{64})  (kalino-([0-9]+(\.[0-9]+)*)-$Platform\.($forms))$"
     $found = foreach ($line in Get-Content -LiteralPath $Sums) {
         if ($line -match $pattern) {
             $parts = @($Matches[3] -split '\.') + @('0') * 8
             $order = ($parts[0..7] | ForEach-Object { $_.PadLeft(20, '0') }) -join '.'
-            [pscustomobject]@{ Sha = $Matches[1]; Name = $Matches[2]; Version = $Matches[3]; Order = $order }
+            [pscustomobject]@{ Sha = $Matches[1]; Name = $Matches[2]; Version = $Matches[3]; Order = $order
+                               Xz = $Matches[5] -ne 'zip' }
         }
     }
-    $found | Sort-Object Order | Select-Object -Last 1
+    $found | Sort-Object Order, Xz | Select-Object -Last 1
 }
+
+# Windows' own tar (bsdtar, in Windows 10 since 1803), where it reads xz; none where it is missing or has no xz.
+function Get-XzTar {
+    if (-not $env:SystemRoot) { return '' }
+    $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if ((Test-Path -LiteralPath $tar) -and ((& $tar --version 2>$null) -match 'liblzma')) { $tar } else { '' }
+}
+
+$XzTar = Get-XzTar
 
 # Whether the folder holds all that the package with this SHA-256 put there: what it wrote down there, every file of it.
 function Test-Whole([string]$Folder, [string]$Sha) {
@@ -100,6 +113,10 @@ function Install-Folder([string]$Zip, [string]$Folder, [string]$Sha, [string]$Fr
                 New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force | Out-Null
                 Copy-Item -LiteralPath (Join-Path $From $file) -Destination $to
             }
+        } elseif ($Zip.EndsWith('.tar.xz')) {
+            New-Item -ItemType Directory -Path $unpacked | Out-Null      # the package's top folder left out
+            & $XzTar -xf $Zip -C $unpacked --strip-components 1
+            if ($LASTEXITCODE -ne 0) { throw "$(Split-Path -Leaf $Zip) could not be unpacked (tar ended with $LASTEXITCODE)." }
         } else {
             Expand-Archive -LiteralPath $Zip -DestinationPath $unpacked
         }

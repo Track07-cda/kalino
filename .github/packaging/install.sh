@@ -147,12 +147,14 @@ app_entry() {
         return 0
     fi
     mkdir -p "$ENTRIES"
+    icon=$1/kalino-mark.png                     # an older package has its SVG alone
+    [ -f "$icon" ] || icon=$1/kalino-mark.svg
     {
         say "[Desktop Entry]"
         say "Type=Application"
         say "Name=Kalino"
         say "Exec=\"$1/kalino-agent\" --app"
-        say "Icon=$1/kalino-mark.png"
+        say "Icon=$icon"
         say "Terminal=false"
         say "Categories=Utility;"
     } > "$ENTRIES/kalino.desktop.new" && mv -f "$ENTRIES/kalino.desktop.new" "$ENTRIES/kalino.desktop"
