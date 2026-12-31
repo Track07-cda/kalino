@@ -475,13 +475,42 @@ pub fn env_key(kind: &str, store: &Path) -> Result<String, SettingsError> {
     })
 }
 
-/// A provider's settings: the ones kept, over the key its environment variable gives, over its defaults.
+/// Whether a built-in provider reaches its company's own address.
+fn at_home(kind: &str, kept: &Cfg, store: &Path) -> Result<bool, SettingsError> {
+    Ok(match official(kind) {
+        Some(url) => api_url(kind, kept, store)? == url,
+        None => value(kept, "url").is_empty(),
+    })
+}
+
+/// The key kept for another built-in provider of the same company, while both reach its own address; empty if none.
+fn company_key(kind: &str, kept_here: &Cfg, store: &Path) -> Result<String, SettingsError> {
+    let ours = providers();
+    let Some(var) = ours.iter().find(|(k, _)| *k == kind).map(|(_, b)| b.env.clone()).filter(|e| !e.is_empty())
+        else { return Ok(String::new()) };
+    if !at_home(kind, kept_here, store)? {
+        return Ok(String::new());
+    }
+    let all = all_settings(store)?;
+    for (k, _) in ours.iter().filter(|(k, b)| *k != kind && b.env == var) {
+        let kept = all.get(*k).and_then(Value::as_object).cloned().unwrap_or_default();
+        let key = value(&kept, "key");
+        if !key.trim().is_empty() && at_home(k, &kept, store)? {
+            return Ok(key);
+        }
+    }
+    Ok(String::new())
+}
+
+/// A provider's settings: the ones kept, over the key kept for another of its company's (company_key), over the key
+/// its environment variable gives, over its defaults.
 pub fn layered(kind: &str, kept_here: &Cfg, store: &Path) -> Result<Cfg, SettingsError> {
     let mut out: Cfg = provider(kind, store)?.map(|b| b.defaults).unwrap_or_default().into_iter()
         .map(|(k, v)| (k.to_string(), Value::String(v))).collect();
-    let k = env_key(kind, store)?;
-    if !k.is_empty() {
-        out.insert("key".into(), Value::String(k));
+    for k in [env_key(kind, store)?, company_key(kind, kept_here, store)?] {
+        if !k.is_empty() {
+            out.insert("key".into(), Value::String(k));
+        }
     }
     for (k, v) in kept_here {
         out.insert(k.clone(), v.clone());
@@ -710,14 +739,16 @@ pub fn sign_out(store: &Path, plan_store: &Path) -> Result<String, SettingsError
     Ok(forgotten(plan_store, &[]))
 }
 
-/// Keep a provider just picked or started, as the one in use: the next start (and the menu) begins with it. A key its
-/// environment variable gives stays there, out of the keys kept here; and when that is the key taken, another one kept
-/// here is forgotten, else it would go first again the next time (kept settings go over the environment's).
+/// Keep a provider just picked or started, as the one in use. A key from the environment or another of its company's
+/// providers is not kept here; when the environment's is taken, another one kept here is forgotten.
 pub fn keep_in_use(kind: &str, cfg: &Cfg, store: &Path, say: &dyn Fn(&str)) -> Result<Cfg, SettingsError> {
     let from_env = env_key(kind, store)?;
-    let values: Cfg = cfg.iter().filter(|(k, v)| *k != "key" || py::str_of(v) != from_env)
+    let own = kept(kind, store)?;
+    let mine = value(&own, "key");
+    let shared = if mine.is_empty() { company_key(kind, &own, store)? } else { String::new() };
+    let borrowed = |key: &str| key == from_env || (!shared.is_empty() && key == shared);
+    let values: Cfg = cfg.iter().filter(|(k, v)| *k != "key" || !borrowed(&py::str_of(v)))
         .map(|(k, v)| (k.clone(), v.clone())).collect();
-    let mine = value(&kept(kind, store)?, "key");
     let took_env = !from_env.is_empty() && value(cfg, "key") == from_env && !mine.is_empty() && mine != from_env;
     keep_as(kind, &values, if took_env { &["key"] } else { &[] }, true, store, say)
 }
