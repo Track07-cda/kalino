@@ -270,7 +270,7 @@ impl Wayland {
     /// size there are the stream's; its scale, and whether the stage counts physical pixels, Mutter's.
     fn stage_on_frames(&self) -> OnFrames {
         let Some((at, logical, frame)) = self.live.lock().unwrap().as_ref()
-            .map(|l| (l.session.stream.position, l.session.stream.size, size_of(l))) else {
+            .map(|l| (l.session.stream.position.unwrap_or_default(), l.session.stream.size, size_of(l))) else {
             return OnFrames::plain();
         };
         let mut kept = self.monitor.lock().unwrap();

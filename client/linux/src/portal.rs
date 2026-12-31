@@ -91,8 +91,9 @@ fn keep_token_in(dir: &Path, token: Option<&str>) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stream {
     pub node: u32,
-    pub position: (i32, i32),
+    pub position: Option<(i32, i32)>,
     pub size: (i32, i32),
+    pub mapping_id: Option<String>,
 }
 
 /// Why a session could not be had.
@@ -476,18 +477,13 @@ fn texts(v: &OwnedValue) -> Vec<String> {
     }
 }
 
-/// The streams a Start answer lists: each one's node and its position and size.
+/// The streams a Start answer lists: each one's node, logical geometry and optional EIS mapping ID.
 fn streams(v: &OwnedValue) -> Vec<Stream> {
     let Value::Array(all) = &**v else { return Vec::new() };
-    let pair = |v: Option<&Value>| -> (i32, i32) {
-        match v {
-            Some(Value::Structure(s)) => {
-                let f = s.fields();
-                let n = |i: usize| f.get(i).and_then(|x| i32::try_from(x).ok()).unwrap_or(0);
-                (n(0), n(1))
-            }
-            _ => (0, 0),
-        }
+    let pair = |v: Option<&Value>| -> Option<(i32, i32)> {
+        let Value::Structure(s) = v? else { return None };
+        let [x, y] = s.fields() else { return None };
+        Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?))
     };
     all.iter().filter_map(|s| {
         let Value::Structure(s) = s else { return None };
@@ -497,7 +493,9 @@ fn streams(v: &OwnedValue) -> Vec<Stream> {
         // each value of an a{sv} is a variant holding the value
         let get = |k: &str| props.iter().find(|(name, _)| <&str>::try_from(*name).is_ok_and(|n| n == k))
             .map(|(_, v)| match v { Value::Value(inner) => &**inner, other => other });
-        Some(Stream { node, position: pair(get("position")), size: pair(get("size")) })
+        let mapping_id = get("mapping_id").and_then(|v| <&str>::try_from(v).ok()).filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(Stream { node, position: pair(get("position")), size: pair(get("size")).unwrap_or_default(), mapping_id })
     }).collect()
 }
 
@@ -568,5 +566,25 @@ impl Portal {
             1 => Err(Refused::No),
             _ => Err(Refused::Failed(format!("{method} ended ({code})"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_stream_coordinates_do_not_identify_the_origin() {
+        let stream = |props: Options<'_>| {
+            let value = OwnedValue::try_from(Value::from(vec![(42u32, props)])).unwrap();
+            streams(&value).pop().unwrap()
+        };
+        let mut props = Options::from([("size", Value::from((1600i32, 900i32)))]);
+        assert_eq!(stream(props.clone()).position, None);
+        props.insert("position", Value::from((0i32, 0i32)));
+        props.insert("mapping_id", Value::from("monitor"));
+        let s = stream(props);
+        assert_eq!(s.mapping_id.as_deref(), Some("monitor"));
+        assert_eq!((s.position, s.size), (Some((0, 0)), (1600, 900)));
     }
 }
