@@ -8,7 +8,7 @@
 //! application's window to the front. The user's hand on the mouse or keyboard between Kalino's actions is seen all
 //! the same (the pointer on the stream, Mutter's idle monitor for keys and buttons).
 
-use crate::access::{self, Access, Acted, Atspi, Dbus, Node, Placing, Top};
+use crate::access::{self, Access, Acted, Atspi, Dbus, Focus, Node, Placing, Top};
 use crate::apps;
 use crate::audio;
 use crate::ime;
@@ -90,6 +90,61 @@ struct Live {
     capture: Capture,
 }
 
+#[derive(Default)]
+enum Target {
+    #[default]
+    Current,
+    Field(Node),
+    // A Tab should work without accessibility. Keep even a failed probe so a subsequent
+    // Unicode write cannot silently use whichever field still has focus.
+    AfterTab(Result<Focus, Error>),
+}
+
+impl Target {
+    fn resolve(self, access: &Access) -> Result<Option<Node>, Error> {
+        match self {
+            Self::Current => Ok(None),
+            Self::Field(node) => Ok(Some(node)),
+            Self::AfterTab(from) => access.after_tab(from?).map(Some),
+        }
+    }
+
+    fn before_tab(self, access: &Access, window: &str) -> Result<Focus, Error> {
+        access.before_tab(window, self.resolve(access)?.as_ref())
+    }
+}
+
+#[derive(Default)]
+struct Actions {
+    observed: AtomicU64,
+    next: Mutex<Target>,
+}
+
+impl Actions {
+    // A read-ahead observation can land between a click or Tab and the next type.
+    fn observed(&self, generation: u64) {
+        if self.observed.swap(generation, SeqCst) != generation {
+            *self.next.lock().unwrap() = Target::Current;
+        }
+    }
+
+    fn act(&self, a: &Action, by_ref: impl FnOnce() -> Result<Option<Node>, Error>,
+           direct: impl FnOnce(Target) -> Result<Target, Error>) -> Result<(), Error> {
+        let mut next = self.next.lock().unwrap();
+        let mut previous = std::mem::take(&mut *next);
+        if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
+            // The planner sends type(control, text) as click(ref) followed by type(text).
+            previous = by_ref()?.map_or(Target::Current, Target::Field);
+            if a.kind != "type" {
+                *next = previous;
+                return Ok(());
+            }
+        }
+        *next = direct(previous)?;
+        Ok(())
+    }
+}
+
 pub struct Wayland {
     bus: Connection,
     live: Mutex<Option<Live>>,
@@ -100,12 +155,11 @@ pub struct Wayland {
     redraws: Arc<Redraws>,
     pub app: OnceLock<Arc<App>>,
     generation: AtomicU64,
-    observed: AtomicU64,
+    actions: Actions,
     held: Mutex<Vec<Held>>,
     sent: Mutex<Instant>,
     pointed: Mutex<Instant>,                    // when Kalino last moved the pointer
     placed: Mutex<Option<(f64, f64)>>,
-    action: Mutex<Option<Node>>,                // field clicked by ref for the immediately following type
     starting: Mutex<()>,                        // held while the session is opened again
 }
 
@@ -118,8 +172,8 @@ impl Wayland {
             bus, live: Mutex::new(None), access: Access::windowed(), stage: Mutex::new(None), tops: Mutex::new(None),
             monitor: Mutex::new(None),
             redraws: Arc::new(Redraws::new()), app: OnceLock::new(), generation: AtomicU64::new(0),
-            observed: AtomicU64::new(0), held: Mutex::default(), sent: Mutex::new(Instant::now()),
-            pointed: Mutex::new(Instant::now()), placed: Mutex::new(None), action: Mutex::new(None),
+            actions: Actions::default(), held: Mutex::default(), sent: Mutex::new(Instant::now()),
+            pointed: Mutex::new(Instant::now()), placed: Mutex::new(None),
             starting: Mutex::new(()),
         };
         w.start(true)?;
@@ -171,7 +225,7 @@ impl Wayland {
     }
 
     fn check(&self) -> Result<(), Error> {
-        if self.generation.load(SeqCst) != self.observed.load(SeqCst) {
+        if self.generation.load(SeqCst) != self.actions.observed.load(SeqCst) {
             return unable("user took over; observe again");
         }
         Ok(())
@@ -298,7 +352,7 @@ impl Wayland {
     }
 
     /// Leave keysyms and navigation to the portal. Only a field known to lack direct insertion needs a paste.
-    fn type_text(&self, s: &Session, a: &Action, text: &str, mut target: Option<Node>) -> Result<(), Error> {
+    fn type_text(&self, s: &Session, a: &Action, text: &str, mut next: Target) -> Result<Target, Error> {
         let check = || {
             self.check()?;
             if s.closed() || !s.drives() {
@@ -307,6 +361,14 @@ impl Wayland {
             Ok(())
         };
         for (part, before_unicode) in typing_steps(text) {
+            if matches!(part, Typed::Key("tab")) && !before_unicode {
+                next = Target::AfterTab(next.before_tab(&self.access, &a.window));
+                self.tap(s, key::Tab)?;
+                continue;
+            }
+            let mut target = if before_unicode || matches!(&part, Typed::Text(t) if !keyed(t)) {
+                next.resolve(&self.access)?
+            } else { None };
             match part {
                 Typed::Key("tab") if before_unicode => {
                     let from = self.access.before_tab(&a.window, target.as_ref())?;
@@ -331,8 +393,9 @@ impl Wayland {
                         |verify| self.paste(s, &t, verify))?;
                 }
             }
+            next = target.map_or(Target::Current, Target::Field);
         }
-        Ok(())
+        Ok(if matches!(next, Target::AfterTab(_)) { next } else { Target::Current })
     }
 
     /// Text put in by the clipboard and Ctrl+V (Ctrl+Shift+V in a terminal), the text the user had on it offered again
@@ -373,23 +436,7 @@ impl Wayland {
         Ok(())
     }
 
-    /// One action (perform's): by a control's ref, or of the pointer and keyboard.
-    fn act(&self, a: &Action) -> Result<(), Error> {
-        // The planner sends type(control, text) as click(ref) then type(text), with no ref on the second action.
-        let mut clicked = self.action.lock().unwrap();
-        let previous = clicked.take();
-        if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
-            let field = self.by_ref(a)?;
-            if a.kind == "type" {
-                return self.direct(a, field);
-            }
-            *clicked = field;
-            return Ok(());
-        }
-        self.direct(a, previous)
-    }
-
-    fn direct(&self, a: &Action, target: Option<Node>) -> Result<(), Error> {
+    fn direct(&self, a: &Action, target: Target) -> Result<Target, Error> {
         self.check()?;
         let live = self.live()?;
         let Some(l) = live.as_ref() else { return unable("no screen") };
@@ -402,7 +449,7 @@ impl Wayland {
     }
 
     /// One action of the pointer and keyboard (act's), on a screen `size` wide and high.
-    fn hands(&self, a: &Action, s: &Session, size: (f64, f64), target: Option<Node>) -> Result<(), Error> {
+    fn hands(&self, a: &Action, s: &Session, size: (f64, f64), target: Target) -> Result<Target, Error> {
         let text = |k| a.string(k).unwrap_or_default();
         let kind = a.kind.as_str();
         if (a.args.contains_key("x") || a.args.contains_key("y")) && a.point().is_none() {
@@ -410,8 +457,11 @@ impl Wayland {
         }
         match kind {
             "type" => return self.type_text(s, a, &text("text"), target),
-            "key_down" | "key_up" => return self.pressed(s, Held::Key(symbol(&text("key"))?), kind == "key_down"),
-            "activate_app" => return apps::open(&text("app"), self),
+            "key_down" | "key_up" => {
+                self.pressed(s, Held::Key(symbol(&text("key"))?), kind == "key_down")?;
+                return Ok(Target::Current);
+            }
+            "activate_app" => return apps::open(&text("app"), self).map(|()| Target::Current),
             "click" | "move" | "drag" | "mouse_down" | "mouse_up" | "keys" | "scroll" => (),
             _ => return unable(format!("unsupported Wayland action: {kind}")),
         }
@@ -434,6 +484,9 @@ impl Wayland {
             "middle" => MIDDLE,
             _ => return bad("unknown button"),
         };
+        let next = if kind == "keys" && tab_combo(&mods, &syms) {
+            Target::AfterTab(target.before_tab(&self.access, &a.window))
+        } else { Target::Current };
         for &m in &held {
             self.pressed(s, Held::Key(m), true)?;
         }
@@ -486,7 +539,7 @@ impl Wayland {
         for &m in held.iter().rev() {
             self.pressed(s, Held::Key(m), false)?;
         }
-        Ok(())
+        Ok(next)
     }
 
     /// An action on a control of the list, found again by its ref (Access::act_in): what AT-SPI does to it, or a click
@@ -502,7 +555,7 @@ impl Wayland {
             click.args.insert("x".into(), json!(x.round()));
             click.args.insert("y".into(), json!(y.round()));
             click.window = a.window.clone();
-            self.direct(&click, None)?;
+            self.direct(&click, Target::Current)?;
         }
         // Both GrabFocus and a portal click can return while the old field still has the keyboard.
         if let Some(target) = &field {
@@ -587,8 +640,11 @@ fn size_of(l: &Live) -> (f64, f64) {
     }
 }
 
-// Wait for every navigation leading up to an insertion. With two outstanding Tabs, observing one
-// focus change cannot tell us whether the second has taken effect. Leave trailing keys alone.
+fn tab_combo(mods: &[keys::Modifier], syms: &[u32]) -> bool {
+    syms == [key::Tab] && matches!(mods, [] | [keys::Modifier::Shift])
+}
+
+// Wait for every navigation leading up to an insertion. A trailing Tab can precede a separate type.
 pub(crate) fn typing_steps(text: &str) -> impl Iterator<Item = (Typed, bool)> {
     let parts = keys::typing(text);
     let last = parts.iter().rposition(|p| matches!(p, Typed::Text(t) if !keyed(t))).unwrap_or(0);
@@ -723,11 +779,7 @@ impl Desktop for Wayland {
         self.generation.load(SeqCst)
     }
     fn observed(&self, generation: u64) {
-        // A read-ahead observation can land between click(ref) and type. Only a takeover or a
-        // new session invalidates their link before the next action consumes it.
-        if self.observed.swap(generation, SeqCst) != generation {
-            *self.action.lock().unwrap() = None;
-        }
+        self.actions.observed(generation);
     }
     fn check_input(&self, generation: u64) -> Result<(), Error> {
         if self.generation() != generation {
@@ -758,7 +810,7 @@ impl Desktop for Wayland {
     }
     fn perform(&self, a: &Action) -> Result<(), Error> {
         self.forget_tops();
-        let done = self.act(a);
+        let done = self.actions.act(a, || self.by_ref(a), |target| self.direct(a, target));
         self.forget_tops();
         done
     }
@@ -823,5 +875,56 @@ impl Desktop for Wayland {
     }
     fn playing(&self, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
         audio::playing(take)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_survives_observation_for_one_type_but_not_a_takeover() {
+        let actions = Actions::default();
+        let node: Node = (":1.3".into(), "/field".try_into().unwrap());
+        let click = Action::new("click", "e2", Json::new());
+        let typing = Action::new("type", "", obj(json!({"text": "中文"})));
+        let focus = || actions.act(&click, || Ok(Some(node.clone())), |_| panic!("unexpected direct click")).unwrap();
+        let type_once = || actions.act(&typing, || panic!("no ref"), |target| {
+            assert!(matches!(target, Target::Current));
+            Ok(Target::Current)
+        }).unwrap();
+        focus();
+        actions.observed(0);
+        actions.act(&typing, || panic!("no ref"), |target| {
+            assert!(matches!(target, Target::Field(n) if n == node));
+            Ok(Target::Current)
+        }).unwrap();
+        type_once();
+        focus();
+        actions.observed(1);
+        type_once();
+    }
+
+    #[test]
+    fn missing_tab_origin_cannot_default_to_the_old_field_after_observation() {
+        let actions = Actions::default();
+        let tab = Action::new("keys", "", obj(json!({"combo": "tab"})));
+        actions.act(&tab, || unreachable!(), |_| Ok(Target::AfterTab(unable("no unique focus")))).unwrap();
+        actions.observed(0);
+        let typing = Action::new("type", "", obj(json!({"text": "中文"})));
+        let result = actions.act(&typing, || unreachable!(), |target| {
+            target.resolve(&Access::windowed())?;
+            panic!("must stop before typing")
+        });
+        assert!(matches!(result, Err(Error::Unable(_))));
+    }
+
+    #[test]
+    fn only_tab_and_shift_tab_expect_a_focus_change() {
+        for combo in ["Tab", " Shift + TAB ", "ctrl+tab", "alt+tab", "super+tab", "ctrl+shift+tab", "a+tab"] {
+            let (mods, names) = keys::combo(combo);
+            let syms = names.iter().map(|n| symbol(n).unwrap()).collect::<Vec<_>>();
+            assert_eq!(tab_combo(&mods, &syms), matches!(combo, "Tab" | " Shift + TAB "), "{combo}");
+        }
     }
 }

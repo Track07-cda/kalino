@@ -3,6 +3,7 @@
 //! /elements) read with the walk of kalino_agent_core::controls, by whose refs an action finds its control again. Every
 //! question goes to AT-SPI through Atspi: the bus's answers (Dbus), or a test's.
 mod unicode;
+pub(crate) use unicode::Focus;
 
 use kalino_agent_core::action::Action;
 use kalino_agent_core::controls::{self, role, Area, Control, Details, Refs, Tree, LONGEST};
