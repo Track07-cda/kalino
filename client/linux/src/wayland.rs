@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering::SeqCst},
-    Arc, Mutex, MutexGuard, OnceLock,
+    Arc, Mutex, MutexGuard, OnceLock, Weak,
 };
 use std::time::{Duration, Instant};
 use xkeysym::{key, Keysym};
@@ -154,6 +154,7 @@ pub struct Wayland {
     monitor: Mutex<Option<(Instant, (i32, i32), Option<(f64, bool)>)>>,
     redraws: Arc<Redraws>,
     pub app: OnceLock<Arc<App>>,
+    agent: OnceLock<Weak<Agent>>,
     generation: AtomicU64,
     actions: Actions,
     held: Mutex<Vec<Held>>,
@@ -171,7 +172,8 @@ impl Wayland {
         let w = Wayland {
             bus, live: Mutex::new(None), access: Access::windowed(), stage: Mutex::new(None), tops: Mutex::new(None),
             monitor: Mutex::new(None),
-            redraws: Arc::new(Redraws::new()), app: OnceLock::new(), generation: AtomicU64::new(0),
+            redraws: Arc::new(Redraws::new()), app: OnceLock::new(), agent: OnceLock::new(),
+            generation: AtomicU64::new(0),
             actions: Actions::default(), held: Mutex::default(), sent: Mutex::new(Instant::now()),
             pointed: Mutex::new(Instant::now()), placed: Mutex::new(None),
             starting: Mutex::new(()),
@@ -207,16 +209,20 @@ impl Wayland {
 
     // The input socket can go away while the stream is still live. End both together, and
     // invalidate actions from the previous observation even if they race the watcher.
-    fn retire_closed(&self) -> bool {
+    fn retire_closed(&self) {
         let mut live = self.live.lock().unwrap();
         if !live.as_ref().is_some_and(|l| l.session.closed()) {
-            return false;
+            return;
         }
         self.generation.fetch_add(1, SeqCst);
         self.held.lock().unwrap().clear();
         *self.placed.lock().unwrap() = None;
+        // A request can find the disconnect before the watcher. Report the takeover once,
+        // while the same lock still prevents another caller from replacing the session.
+        if let Some(agent) = self.agent.get().and_then(Weak::upgrade) {
+            agent.hand.moved(true);
+        }
         *live = None;
-        true
     }
 
     /// The session, opened again (with the kept token, so no dialog) where the user ended the last one; by one
@@ -596,6 +602,8 @@ impl Wayland {
         };
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])
             .unwrap_or_else(|e| kalino_agent_core::launch::fail(&e.to_string()));
+        // The agent owns this desktop. Link back before the watcher or the server starts.
+        let _ = self.agent.set(Arc::downgrade(&agent));
         let me = self.clone();
         std::thread::spawn(move || {
             if signals.forever().next().is_some() {
@@ -612,9 +620,7 @@ impl Wayland {
             let mut seen: Option<(f64, f64)> = None;           // the pointer at the last look
             loop {
                 std::thread::sleep(WATCH);
-                if self.retire_closed() {
-                    agent.hand.moved(true);
-                }
+                self.retire_closed();
                 let quiet = self.pointed.lock().unwrap().elapsed() > OWN;        // Kalino's keys move it not
                 // the pointer where Kalino did not put it: the user's hand on the mouse, which takes nothing over (the
                 // idle monitor counts a move alone at times, and at times not: trials of 12-29)
